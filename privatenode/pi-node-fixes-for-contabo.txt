@@ -1,0 +1,600 @@
+================================================================================
+        PI NODE — FIXES APPLIED (May 2, 2026)
+        Server: vmi3274698 / vmi3274699
+================================================================================
+
+
+================================================================================
+FIX 1 — CRONTAB SETUP (EDITOR PROMPT)
+================================================================================
+
+PROBLEM:
+  Running `crontab -e` for first time showed editor selection prompt.
+  Had to pick an editor before cron jobs could be added.
+
+FIX:
+  Selected nano (option 1) then added two cron jobs:
+
+    # Check every 5 minutes — restarts only if unhealthy
+    */5 * * * * /root/pi-node/healthcheck.sh
+
+    # Force restart every 2 hours regardless
+    0 */2 * * * cd /root/pi-node && docker compose restart >> /root/pi-node/restart.log 2>&1
+
+VERIFY:
+  crontab -l
+
+NOTE:
+  Crontab lives on the HOST server — not inside Docker.
+  It is NEVER affected by container restarts, wipes, or docker compose down.
+
+
+================================================================================
+FIX 2 — WRONG DOCKER COMMAND IN HEALTHCHECK + CRONTAB
+================================================================================
+
+PROBLEM:
+  restart.log showed:
+    docker-compose: command not found
+
+  This is because newer Docker uses `docker compose` (plugin)
+  not `docker-compose` (old standalone binary).
+
+FIX — Update healthcheck.sh:
+  nano /root/pi-node/healthcheck.sh
+
+  Change:
+    cd /root/pi-node && docker-compose restart >> /root/pi-node/restart.log 2>&1
+
+  To:
+    cd /root/pi-node && docker compose restart >> /root/pi-node/restart.log 2>&1
+
+FIX — Update crontab:
+  crontab -e
+
+  Change:
+    0 */2 * * * cd /root/pi-node && docker-compose restart >> /root/pi-node/restart.log 2>&1
+
+  To:
+    0 */2 * * * cd /root/pi-node && docker compose restart >> /root/pi-node/restart.log 2>&1
+
+RULE:
+  Always use `docker compose` (with space) — NOT `docker-compose` (with hyphen)
+
+
+================================================================================
+FIX 3 — HORIZON ENV VARS NOT LOADING
+================================================================================
+
+PROBLEM:
+  Running:
+    docker exec -it mainnet env | grep -E "HORIZON|RATE"
+  Returned nothing — all Horizon settings were missing.
+
+CAUSE:
+  The .env file was missing the Horizon performance variables.
+
+FIX:
+  cat >> /root/pi-node/.env << 'EOF'
+  HORIZON_PER_HOUR_RATE_LIMIT=0
+  HORIZON_MAX_DB_CONNECTIONS=500
+  HORIZON_ORCA_MAX_DB_CONNECTIONS=500
+  HORIZON_CONNECTION_TIMEOUT=55
+  HORIZON_HTTP_PORT=8000
+  HORIZON_INGEST=true
+  EOF
+
+  Then restart node to pick up new .env:
+    cd /root/pi-node && docker compose down && docker compose up -d
+
+VERIFY:
+  docker exec -it mainnet env | grep -E "HORIZON|RATE"
+
+  Expected output:
+    HORIZON_HTTP_PORT=8000
+    HORIZON_ORCA_MAX_DB_CONNECTIONS=500
+    HORIZON_CONNECTION_TIMEOUT=55
+    HORIZON_INGEST=true
+    HORIZON_PER_HOUR_RATE_LIMIT=0
+    HORIZON_MAX_DB_CONNECTIONS=500
+
+
+================================================================================
+FIX 4 — POSTGRESQL STILL ON DEFAULT SETTINGS
+================================================================================
+
+PROBLEM:
+  PostgreSQL was showing default values (not tuned):
+    max_connections    = 200  (should be 500)
+    shared_buffers     = 128MB (should be 2GB)
+    work_mem           = 4MB  (should be 16MB)
+    wal_buffers        = 4MB  (should be 64MB)
+    synchronous_commit = on   (should be off)
+
+CAUSE:
+  Previous tuning was applied to /etc/postgresql/ inside the container
+  which resets on every restart. Must edit /opt/stellar/ which is a
+  mounted volume and persists across restarts.
+
+ACTIVE CONFIG FILES (confirmed):
+  /opt/stellar/postgresql/data/postgresql.conf   <- had max_connections = 100
+  /opt/stellar/postgresql/etc/postgresql.conf    <- had max_connections = 200
+
+FIX — Enter container:
+  docker exec -it mainnet bash
+
+  Inside container:
+
+    # Fix max_connections in both files
+    sed -i 's/max_connections = 100/max_connections = 500/' /opt/stellar/postgresql/data/postgresql.conf
+    sed -i 's/max_connections = 200/max_connections = 500/' /opt/stellar/postgresql/etc/postgresql.conf
+
+    # Append performance tuning to active config
+    cat >> /opt/stellar/postgresql/etc/postgresql.conf << 'EOF'
+    shared_buffers = 2GB
+    effective_cache_size = 8GB
+    work_mem = 16MB
+    maintenance_work_mem = 512MB
+    synchronous_commit = off
+    checkpoint_completion_target = 0.9
+    wal_buffers = 64MB
+    EOF
+
+    # Restart PostgreSQL inside container
+    supervisorctl stop postgresql
+    sleep 3
+    supervisorctl start postgresql
+    sleep 5
+
+    # Verify (must run as postgres user -- NOT as root)
+    su - postgres -c "psql -c \"SHOW max_connections;\""
+    su - postgres -c "psql -c \"SHOW shared_buffers;\""
+    su - postgres -c "psql -c \"SHOW work_mem;\""
+    su - postgres -c "psql -c \"SHOW wal_buffers;\""
+    su - postgres -c "psql -c \"SHOW synchronous_commit;\""
+
+    exit
+
+VERIFIED LIVE OUTPUT:
+  max_connections    = 500   OK
+  shared_buffers     = 2GB   OK
+  work_mem           = 16MB  OK
+  wal_buffers        = 64MB  OK
+  synchronous_commit = off   OK
+
+
+================================================================================
+FIX 5 — psql: FATAL: Peer authentication failed for user "postgres"
+================================================================================
+
+PROBLEM:
+  Running this inside container:
+    psql -U postgres -c "SHOW max_connections;"
+  Returned:
+    FATAL: Peer authentication failed for user "postgres"
+
+CAUSE:
+  PostgreSQL peer authentication only allows connections where the
+  OS user matches the DB user. Root cannot connect as postgres directly.
+
+FIX:
+  Always use su - postgres to switch user first:
+    su - postgres -c "psql -c \"SHOW max_connections;\""
+
+  This is the correct way to run psql inside this container — always.
+
+NOTE:
+  This error is NOT a node problem. Node works fine. It is just the
+  wrong command syntax for connecting to psql.
+
+
+================================================================================
+FIX 6 — PORT 31403 ALREADY IN USE (GHOST DOCKER PROCESSES)
+================================================================================
+
+PROBLEM:
+  docker compose up -d failed with:
+    failed to bind host port 0.0.0.0:31403/tcp: address already in use
+
+  docker ps showed no running containers but ports were still held
+  by leftover docker-pr (docker proxy) ghost processes.
+
+CAUSE:
+  Previous container crashed or was killed ungracefully, leaving
+  docker-proxy processes still holding the ports open.
+
+DIAGNOSE:
+  sudo lsof -i :31401 -i :31402 -i :31403
+
+  Output showed:
+    docker-pr  XXXX  root  TCP *:31401 (LISTEN)
+    docker-pr  XXXX  root  TCP *:31402 (LISTEN)
+    docker-pr  XXXX  root  TCP *:31403 (LISTEN)
+
+FIX:
+  # Kill all ghost processes on all 3 ports at once
+  sudo kill -9 $(sudo lsof -i :31401 -i :31402 -i :31403 | grep LISTEN | awk '{print $2}' | sort -u) 2>/dev/null
+
+  # Clean up leftover containers and networks
+  docker container prune -f
+  docker network prune -f
+
+  # Start node again
+  docker compose up -d
+
+VERIFY:
+  docker ps
+  (should show mainnet with ports listed)
+
+NOTE:
+  PIDs are per-server — always get fresh PIDs with lsof on the
+  correct server. Never copy PIDs from another server session.
+
+
+================================================================================
+FIX 7 — NODE HTTP OFFLINE AFTER RESTART (PORTS NOT BOUND YET)
+================================================================================
+
+PROBLEM:
+  After docker compose up -d, curl returned empty response:
+    Expecting value: line 1 column 1 (char 0)
+
+  docker ps showed container as Up but no ports listed.
+
+CAUSE:
+  Container was still starting internally — Horizon takes 30-60
+  seconds to become available after the container starts.
+
+FIX:
+  Wait 60 seconds then check supervisorctl:
+    docker exec -it mainnet supervisorctl status
+
+  All 3 must show RUNNING:
+    horizon       RUNNING
+    postgresql    RUNNING
+    stellar-core  RUNNING
+
+  Then test:
+    curl -s http://localhost:31401/ | python3 -m json.tool
+
+
+================================================================================
+FIX 8 — "Waiting for postgres to be available" INFINITE LOOP
+================================================================================
+
+PROBLEM:
+  docker logs mainnet showed endless loop:
+    Waiting for postgres to be available...
+    Waiting for postgres to be available...
+    Waiting for postgres to be available...
+
+CAUSE:
+  IPv6 got re-enabled after server restarts. PostgreSQL was trying
+  to bind to IPv6 ([::1]:5432) but IPv6 was disabled at the OS level,
+  causing a conflict. PostgreSQL could not start so Horizon kept waiting.
+
+FIX:
+  # Step 1 — Re-disable IPv6 on host
+  sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+  sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+  sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+
+  # Step 2 — Full reset (clears corrupted PostgreSQL state)
+  cd /root/pi-node
+  docker compose down
+  sudo rm -rf ./data/stellar/*
+  docker compose up -d
+  docker logs mainnet -f
+
+WARNING:
+  rm -rf ./data/stellar/* wipes all PostgreSQL data and ledger state.
+  Node will re-sync from scratch. Apply PostgreSQL tuning again after
+  the files are re-created (see Fix 9).
+
+VERIFY IPv6 is disabled:
+  cat /proc/sys/net/ipv6/conf/all/disable_ipv6
+  (must return 1)
+
+
+================================================================================
+FIX 9 — POSTGRESQL TUNING LOST AFTER DATA WIPE
+================================================================================
+
+PROBLEM:
+  After running rm -rf ./data/stellar/* and restarting, PostgreSQL
+  config files were gone and settings reverted to defaults again:
+    max_connections = 200
+    shared_buffers  = 128MB
+
+CAUSE:
+  rm -rf ./data/stellar/* deletes everything including the postgresql
+  config files stored in the mounted volume. Fresh init creates new
+  files with default values.
+
+FIX:
+  Wait for PostgreSQL to finish initializing after the wipe.
+  Check from outside container until files appear:
+
+    docker exec -it mainnet find /opt/stellar -name postgresql.conf 2>/dev/null
+
+  Once both files appear, enter container and re-apply tuning:
+
+    docker exec -it mainnet bash
+
+    sed -i 's/max_connections = 100/max_connections = 500/' /opt/stellar/postgresql/data/postgresql.conf
+    sed -i 's/max_connections = 200/max_connections = 500/' /opt/stellar/postgresql/etc/postgresql.conf
+
+    cat >> /opt/stellar/postgresql/etc/postgresql.conf << 'EOF'
+    shared_buffers = 2GB
+    effective_cache_size = 8GB
+    work_mem = 16MB
+    maintenance_work_mem = 512MB
+    synchronous_commit = off
+    checkpoint_completion_target = 0.9
+    wal_buffers = 64MB
+    EOF
+
+    supervisorctl stop postgresql
+    sleep 3
+    supervisorctl start postgresql
+    sleep 5
+
+    su - postgres -c "psql -c \"SHOW max_connections;\""
+    su - postgres -c "psql -c \"SHOW shared_buffers;\""
+    su - postgres -c "psql -c \"SHOW synchronous_commit;\""
+
+    exit
+
+NOTE:
+  stellar-core may show SIGABRT once during fresh init — this is
+  normal. It crashes once while PostgreSQL is restarting then
+  recovers automatically. Not an error to worry about.
+
+
+================================================================================
+FIX 10 — docker-compose.yml VERSION WARNING
+================================================================================
+
+PROBLEM:
+  Every docker compose command showed:
+    the attribute `version` is obsolete, it will be ignored
+
+CAUSE:
+  docker-compose.yml had `version: "3.3"` at the top.
+  Newer Docker no longer needs or uses this field.
+
+FIX:
+  sed -i '/^version:/d' /root/pi-node/docker-compose.yml
+
+VERIFY:
+  head -5 /root/pi-node/docker-compose.yml
+  (version line should be gone)
+
+
+================================================================================
+FIX 11 — HORIZON SETTINGS BAKED INTO docker-compose.yml (PERMANENT FIX)
+================================================================================
+
+PROBLEM:
+  Every time data was wiped or container recreated, Horizon env vars
+  had to be manually re-added to .env.
+
+FIX:
+  Add environment block directly into docker-compose.yml so settings
+  survive any wipe or restart automatically.
+
+  Final docker-compose.yml (confirmed working):
+
+    services:
+      mainnet:
+        image: pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+        container_name: mainnet
+        env_file:
+          - ./.env
+        environment:
+          - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+          - NODE_PRIVATE_KEY=${NODE_PRIVATE_KEY}
+          - POSTGRES_HOST=127.0.0.1
+          - HORIZON_PER_HOUR_RATE_LIMIT=0
+          - HORIZON_MAX_DB_CONNECTIONS=500
+          - HORIZON_ORCA_MAX_DB_CONNECTIONS=500
+          - HORIZON_CONNECTION_TIMEOUT=55
+          - HORIZON_HTTP_PORT=8000
+          - HORIZON_INGEST=true
+          - PGSSLMODE=disable
+          - PGCONNECT_TIMEOUT=10
+        volumes:
+          - ./data/stellar:/opt/stellar
+          - ./data/supervisor_logs:/var/log/supervisor
+          - ./data/history:/history
+        ports:
+          - "0.0.0.0:31401:8000"
+          - "0.0.0.0:31402:31402"
+          - "0.0.0.0:31403:1570"
+        restart: unless-stopped
+        command: --mainnet --enable-auto-migrations
+        sysctls:
+          - net.ipv6.conf.all.disable_ipv6=1
+
+  Apply with:
+    nano /root/pi-node/docker-compose.yml
+    docker compose down && docker compose up -d
+
+
+================================================================================
+FINAL VERIFIED STATE (May 2, 2026)
+================================================================================
+
+  Component              Setting                         Value     Status
+  ---------              -------                         -----     ------
+  PostgreSQL             max_connections                 500       OK
+  PostgreSQL             shared_buffers                  2GB       OK
+  PostgreSQL             effective_cache_size            8GB       OK
+  PostgreSQL             work_mem                        16MB      OK
+  PostgreSQL             wal_buffers                     64MB      OK
+  PostgreSQL             synchronous_commit              off       OK
+  Horizon                HORIZON_PER_HOUR_RATE_LIMIT     0         OK
+  Horizon                HORIZON_MAX_DB_CONNECTIONS      500       OK
+  Horizon                HORIZON_ORCA_MAX_DB_CONNECTIONS 500       OK
+  Horizon                HORIZON_CONNECTION_TIMEOUT      55        OK
+  Horizon                HORIZON_INGEST                  true      OK
+  Cron                   healthcheck every 5 min         active    OK
+  Cron                   force restart every 2 hours     active    OK
+  Docker command         docker compose (space not -)    correct   OK
+  IPv6                   disabled on host                1         OK
+  docker-compose.yml     version: line removed           clean     OK
+
+
+================================================================================
+FULL HEALTH CHECK — RUN THIS TO VERIFY EVERYTHING IS WORKING
+================================================================================
+
+Run these commands one by one. All expected outputs shown.
+
+
+-- 1. All 3 services running inside container --
+
+  docker exec -it mainnet supervisorctl status
+
+  Expected:
+    horizon       RUNNING
+    postgresql    RUNNING
+    stellar-core  RUNNING
+
+
+-- 2. Horizon env vars loaded --
+
+  docker exec -it mainnet env | grep -E "HORIZON|RATE"
+
+  Expected:
+    HORIZON_PER_HOUR_RATE_LIMIT=0
+    HORIZON_MAX_DB_CONNECTIONS=500
+    HORIZON_INGEST=true
+
+
+-- 3. Rate limit gone — all must return 200, never 429 --
+
+  for i in {1..20}; do curl -s -o /dev/null -w "%{http_code}\n" http://localhost:31401/; done
+
+  Expected: 20 lines all showing 200
+
+
+-- 4. PostgreSQL tuning confirmed --
+
+  docker exec -it mainnet su - postgres -c "psql -c \"SHOW max_connections;\""
+  docker exec -it mainnet su - postgres -c "psql -c \"SHOW shared_buffers;\""
+  docker exec -it mainnet su - postgres -c "psql -c \"SHOW synchronous_commit;\""
+
+  Expected:
+    max_connections    = 500
+    shared_buffers     = 2GB
+    synchronous_commit = off
+
+
+-- 5. Node sync status --
+
+  curl -s http://localhost:31401/ | python3 -m json.tool
+
+  Expected (syncing):
+    "core_synced": false   <- still catching up, normal
+  Expected (fully synced):
+    "core_synced": true    <- ready for bots
+
+
+-- 6. Compare your node vs Pi mainnet --
+
+  echo "YOUR NODE:" && curl -s http://localhost:31401/ | python3 -m json.tool | grep ingest_latest_ledger
+  echo "PI MAINNET:" && curl -s https://api.mainnet.minepi.com | python3 -m json.tool | grep ingest_latest_ledger
+
+  Expected when fully synced: both numbers match exactly
+
+
+-- 7. Cron jobs active --
+
+  crontab -l
+
+  Expected:
+    */5 * * * * /root/pi-node/healthcheck.sh
+    0 */2 * * * cd /root/pi-node && docker compose restart >> /root/pi-node/restart.log 2>&1
+
+
+-- 8. IPv6 still disabled --
+
+  cat /proc/sys/net/ipv6/conf/all/disable_ipv6
+
+  Expected: 1
+
+
+-- 9. RAM and Docker resource usage --
+
+  free -h
+  docker stats mainnet --no-stream
+
+  Expected: RAM used by mainnet should be under 80% of total
+
+
+-- 10. Restart log is healthy --
+
+  tail -20 /root/pi-node/restart.log
+
+  Expected: lines showing "Node healthy (200 OK)"
+  Bad sign: repeated "Node unhealthy" entries
+
+
+================================================================================
+QUICK REFERENCE — DAY TO DAY COMMANDS
+================================================================================
+
+-- Start node --
+cd /root/pi-node && docker compose up -d
+
+-- Stop node --
+cd /root/pi-node && docker compose down
+
+-- Restart node --
+cd /root/pi-node && docker compose restart
+
+-- Watch live logs --
+docker logs mainnet -f
+
+-- Enter container --
+docker exec -it mainnet bash
+
+-- Full clean restart (if ports stuck) --
+sudo kill -9 $(sudo lsof -i :31401 -i :31402 -i :31403 | grep LISTEN | awk '{print $2}' | sort -u) 2>/dev/null
+docker container prune -f
+docker network prune -f
+docker compose up -d
+
+-- Full reset (if broken beyond repair) --
+docker compose down
+sudo rm -rf ./data/stellar/*
+sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+docker compose up -d
+(then re-apply PostgreSQL tuning from Fix 9 after files appear)
+
+-- Watch restart log live --
+tail -f /root/pi-node/restart.log
+
+-- Check sync progress --
+curl -s http://localhost:31401/ | python3 -m json.tool
+
+
+================================================================================
+IMPORTANT RULES TO REMEMBER
+================================================================================
+
+1. Always use `docker compose` with a SPACE — never `docker-compose` with hyphen
+2. Always edit PostgreSQL config under /opt/stellar/ — NOT /etc/postgresql/
+3. Always connect to psql with: su - postgres -c "psql -c \"QUERY;\""
+4. After any .env change do full down + up: docker compose down && docker compose up -d
+5. After any data wipe (rm -rf ./data/stellar/*) re-apply PostgreSQL tuning
+6. IPv6 must stay disabled — check after every server reboot
+7. Crontab is on the HOST — never affected by Docker operations
+
+
+================================================================================
+END OF FIXES DOCUMENT
+================================================================================

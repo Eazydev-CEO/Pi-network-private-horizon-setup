@@ -1,0 +1,363 @@
+================================================================================
+        PI NETWORK PRIVATE NODE — FULL SETUP DOCUMENTATION
+        VPS: 38.60.211.235 | Date: April 26, 2026
+================================================================================
+
+OVERVIEW
+--------
+Goal: Run a private Pi Network Horizon node (same as api.mainnet.minepi.com)
+on a personal VPS to eliminate rate limits and gain full API control.
+
+The node at http://217.216.108.114:31401/ was used as reference — it is
+someone else's private Pi node running the official Pi Docker image.
+
+Pi Network's Horizon API is Stellar-based. The official Docker image is:
+  pinetwork/pi-node-docker:organization_mainnet-v1.3-p19.6
+
+================================================================================
+SECTION 1 — CONCEPTS
+================================================================================
+
+Q: Can I build my own private Pi node?
+A: Yes. Pi Core Team provides an official Docker image that runs a full
+   Horizon node identical to api.mainnet.minepi.com.
+
+Q: Can I bypass rate limits with my own node?
+A: Yes. Querying your own node means no external rate limits.
+   You can set --per-hour-rate-limit=0 in Horizon config for unlimited.
+
+Q: Does Fee Bump work on a private node?
+A: Yes. Fee bump is a standard Stellar feature supported out of the box.
+
+Q: What is POSTGRES_PASSWORD?
+A: A password you choose yourself for the PostgreSQL DB inside the container.
+
+Q: What is NODE_PRIVATE_KEY?
+A: A Stellar keypair secret key that identifies your node on the network.
+   It is NOT a wallet key — just a node identity. Auto-generated if omitted.
+   Private key = Secret key (same thing, different names in Stellar SDK).
+
+================================================================================
+SECTION 2 — SERVER REQUIREMENTS
+================================================================================
+
+Minimum:
+  - RAM:     8GB (16GB+ recommended)
+  - Storage: 200GB SSD (500GB+ recommended, ledger grows over time)
+  - CPU:     4+ cores
+  - OS:      Ubuntu 20.04 / 22.04
+  - Ports:   31401, 31402, 31403 open
+
+================================================================================
+SECTION 3 — STEP BY STEP SETUP
+================================================================================
+
+STEP 1 — Update & Install Docker
+---------------------------------
+Commands:
+  sudo apt update && sudo apt upgrade -y
+  sudo apt install docker.io docker-compose git python3-pip -y
+  sudo systemctl enable docker
+  sudo systemctl start docker
+
+ERROR ENCOUNTERED:
+  sudo: unable to resolve host tj57oeaa.vm: Name or service not known
+
+CAUSE:
+  VPS hostname not mapped in /etc/hosts. Harmless warning, does not
+  stop Docker from working.
+
+SOLUTION:
+  echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+  sudo systemctl enable docker
+  sudo systemctl start docker
+  sudo docker --version
+
+
+STEP 2 — Generate Node Keypair
+--------------------------------
+Commands:
+  pip3 install stellar-sdk
+  python3 -c "
+  from stellar_sdk import Keypair
+  kp = Keypair.random()
+  print('Public Key:', kp.public_key)
+  print('Secret Key:', kp.secret)
+  "
+
+Save both keys. Use the Secret Key as NODE_PRIVATE_KEY in .env
+
+
+STEP 3 — Create Project Directory
+-----------------------------------
+Commands:
+  mkdir -p ~/pi-node/data/stellar
+  mkdir -p ~/pi-node/data/supervisor_logs
+  mkdir -p ~/pi-node/data/history
+  cd ~/pi-node
+
+
+STEP 4 — Create .env File
+---------------------------
+File: ~/pi-node/.env
+
+Contents:
+  POSTGRES_PASSWORD=YourStrongPasswordHere
+  NODE_PRIVATE_KEY=SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+  POSTGRES_HOST=127.0.0.1
+
+Commands:
+  nano .env
+  # Paste contents, then Ctrl+X → Y → Enter
+
+
+STEP 5 — Create docker-compose.yml
+-------------------------------------
+File: ~/pi-node/docker-compose.yml
+
+INITIAL VERSION (caused error — see below):
+  name: pi-node
+  services:
+    mainnet:
+      image: pinetwork/pi-node-docker:organization_mainnet-v1.3-p19.6
+      ...
+
+ERROR ENCOUNTERED:
+  ERROR: The Compose file './docker-compose.yml' is invalid because:
+  'name' does not match any of the regexes: '^x-'
+
+CAUSE:
+  Old version of docker-compose does not support the top-level 'name:' key.
+
+SOLUTION:
+  Remove 'name:' field and add 'version: "3.3"' at the top.
+
+FIXED docker-compose.yml:
+  version: "3.3"
+  services:
+    mainnet:
+      image: pinetwork/pi-node-docker:organization_mainnet-v1.3-p19.6
+      container_name: mainnet
+      env_file:
+        - ./.env
+      volumes:
+        - ./data/stellar:/opt/stellar
+        - ./data/supervisor_logs:/var/log/supervisor
+        - ./data/history:/history
+      ports:
+        - "0.0.0.0:31401:8000"
+        - "0.0.0.0:31402:31402"
+        - "0.0.0.0:31403:1570"
+      restart: unless-stopped
+      command: --mainnet --enable-auto-migrations
+      sysctls:
+        - net.ipv6.conf.all.disable_ipv6=1
+
+
+STEP 6 — Open Firewall Ports
+------------------------------
+Commands:
+  sudo ufw allow 31401/tcp
+  sudo ufw allow 31402/tcp
+  sudo ufw enable
+  sudo ufw reload
+  sudo ufw status
+
+Note: Output was "Firewall not enabled (skipping reload)" on first attempt.
+      Run 'sudo ufw enable' first, then reload.
+
+
+STEP 7 — First Run (Interactive)
+----------------------------------
+Command:
+  docker-compose run --rm mainnet --mainnet
+
+ERROR ENCOUNTERED (First attempt):
+  ping failed: failed to connect to DB after 30 attempts:
+  dial tcp [::1]:5432: connect: connection refused
+  Horizon migration failed
+  Migration failed: 001_update_validator3.sh
+  Aborting migration process due to failure
+
+CAUSE:
+  PostgreSQL inside the container was binding to [::1] (IPv6 localhost)
+  instead of 127.0.0.1 (IPv4). The VPS had IPv6 issues causing PostgreSQL
+  to be unreachable.
+
+  curl http://localhost:31401/ returned:
+  curl: (56) Recv failure: Connection reset by peer
+  (Horizon never started because migration failed)
+
+ERROR ENCOUNTERED (Container name conflict):
+  docker: Error response from daemon: Conflict.
+  The container name "/pi-node-fix" is already in use.
+
+SOLUTION FOR CONFLICT:
+  docker rm -f pi-node-fix
+  docker rm -f pi-node
+  docker rm -f mainnet
+  docker ps -a  # verify all gone
+
+SOLUTION FOR IPv6/PostgreSQL issue:
+  # Disable IPv6 system-wide on the host
+  sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+  sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+  sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+
+  # Verify (should print 1)
+  cat /proc/sys/net/ipv6/conf/all/disable_ipv6
+
+  # Clean old data
+  sudo rm -rf ~/pi-node/data/stellar/*
+
+  # Retry
+  docker-compose up
+
+
+STEP 8 — Successful Start
+---------------------------
+After disabling IPv6 and cleaning data, the node started successfully.
+
+Output confirmed:
+  [MIGRATION] [OK] All migrations completed successfully
+  migrations: completed
+  INFO spawned: 'postgresql' with pid 218
+  INFO spawned: 'stellar-core' with pid 219
+  INFO spawned: 'horizon' with pid 220
+  INFO success: postgresql entered RUNNING state
+  INFO success: stellar-core entered RUNNING state
+  INFO success: horizon entered RUNNING state
+
+Node accessible at: http://38.60.211.235:31401/
+
+
+STEP 9 — Run in Background (Detached)
+---------------------------------------
+Commands:
+  cd ~/pi-node
+  docker-compose up -d
+
+  # Watch logs
+  docker logs mainnet -f
+
+  # Monitor sync progress
+  watch -n 5 'curl -s http://localhost:31401/ | python3 -m json.tool | grep -E "horizon_latest_ledger|core_latest_ledger|core_synced"'
+
+
+================================================================================
+SECTION 4 — POST-SETUP: INGESTION
+================================================================================
+
+After first start, API returned:
+  {
+    "type": "https://stellar.org/horizon-errors/still_ingesting",
+    "title": "Still Ingesting",
+    "status": 503,
+    "detail": "Data cannot be presented because it's still being ingested.
+               Please wait for several minutes before trying your request again."
+  }
+
+This is NORMAL. The node is syncing the full Pi mainnet ledger.
+
+Monitor sync via:
+  curl -s http://localhost:31401/ | python3 -m json.tool
+
+Watch for:
+  "core_synced": true          <- node is fully synced when this is true
+  "ingest_latest_ledger": N    <- this number climbs as sync progresses
+  "history_latest_ledger": N   <- this climbs too
+
+Estimated sync time:
+  4 core / 8GB RAM / SSD  →  4–8 hours
+  2 core / 4GB RAM        →  8–16 hours
+  Low spec                →  24+ hours
+
+
+================================================================================
+SECTION 5 — USING THE NODE IN YOUR BOTS
+================================================================================
+
+Python (stellar-sdk):
+  from stellar_sdk import Server
+  server = Server("http://38.60.211.235:31401")
+  # No rate limits, full control
+
+Horizon config tuning (inside container):
+  docker exec -it mainnet bash
+  # Edit horizon config to set rate limit
+  --per-hour-rate-limit=0   # 0 = unlimited
+
+Fee Bump transactions (works out of the box):
+  from stellar_sdk import Server, Keypair, TransactionBuilder, Network
+  server = Server("http://38.60.211.235:31401")
+  # Build fee bump transactions normally
+
+
+================================================================================
+SECTION 6 — USEFUL MANAGEMENT COMMANDS
+================================================================================
+
+  # Check running containers
+  docker ps
+
+  # Check all containers (including stopped)
+  docker ps -a
+
+  # Live logs
+  docker logs mainnet -f
+
+  # Last 50 log lines
+  docker logs mainnet --tail=50
+
+  # Stop node
+  docker-compose down
+
+  # Restart node
+  docker-compose restart
+
+  # Check services inside container
+  docker exec -it mainnet supervisorctl status
+
+  # Check sync status
+  curl http://localhost:31401/ledgers?order=desc&limit=1
+
+  # Remove a stuck container
+  docker rm -f <container_name>
+
+  # Full clean reset
+  docker-compose down
+  docker rm -f mainnet
+  sudo rm -rf ~/pi-node/data/stellar/*
+  docker-compose up
+
+
+================================================================================
+SECTION 7 — PORT REFERENCE
+================================================================================
+
+  Port  | Internal | Purpose                  | Expose Publicly?
+  ------|----------|--------------------------|------------------
+  31401 | 8000     | Horizon HTTP API         | YES
+  31402 | 31402    | Stellar Core Peer        | Optional
+  31403 | 1570     | History                  | Optional
+  5432  | 5432     | PostgreSQL               | NEVER
+  6060  | 6060     | Horizon Admin            | Trusted only
+  11626 | 11626    | stellar-core HTTP Admin  | Trusted only
+
+
+================================================================================
+SECTION 8 — FILE STRUCTURE
+================================================================================
+
+  ~/pi-node/
+  ├── .env                        # Environment variables
+  ├── docker-compose.yml          # Docker compose config
+  └── data/
+      ├── stellar/                # Stellar core + PostgreSQL data
+      ├── supervisor_logs/        # Service logs
+      └── history/                # Ledger history archive
+
+
+================================================================================
+END OF DOCUMENTATION
+================================================================================

@@ -1,0 +1,277 @@
+================================================================================
+        PI NODE — SSL + DOMAIN ROUTING + CORS FIX GUIDE
+        Errors encountered and solutions applied
+================================================================================
+
+
+================================================================================
+SECTION 1 — THE PROBLEM
+================================================================================
+
+When you host your dashboard on HTTPS (e.g. https://pinodes.eazydev.com.ng)
+and your Pi node runs on plain HTTP (http://153.75.245.184:31401), browsers
+block the requests with this error:
+
+  Mixed Content: The page at 'https://pinodes.eazydev.com.ng' was loaded
+  over HTTPS, but requested an insecure resource 'http://153.75.245.184:31401'
+  This request has been blocked; the content must be served over HTTPS.
+
+This is a browser security rule called "Mixed Content" protection.
+It cannot be bypassed in code — the node must be reachable over HTTPS.
+
+There are two solutions:
+  1. Add SSL to your VPS node (proper fix)
+  2. Use a CORS proxy (quick fix, no VPS config needed)
+
+
+================================================================================
+SECTION 2 — SOLUTION 1: POINT A SUBDOMAIN + ADD SSL TO VPS NODE
+================================================================================
+
+This makes your node reachable at https://node1.eazydev.com.ng instead of
+http://153.75.245.184:31401
+
+-- STEP 1: Add DNS A Record in cPanel --
+
+Login to cPanel → Zone Editor (or DNS Zone Editor)
+Add these records:
+
+  Type: A    Name: node1    Value: 153.75.245.184    TTL: 300
+  Type: A    Name: node2    Value: 217.216.108.114   TTL: 300
+
+Wait 5-10 minutes for DNS to propagate.
+
+-- STEP 2: Install Nginx on VPS --
+
+  sudo apt install nginx certbot python3-certbot-nginx -y
+
+-- STEP 3: Create Nginx Config --
+
+  sudo nano /etc/nginx/sites-available/pi-node
+
+Paste:
+
+  server {
+      listen 80;
+      server_name node1.eazydev.com.ng;
+      location / {
+          proxy_pass http://127.0.0.1:31401;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+      }
+  }
+
+Save (Ctrl+X → Y → Enter)
+
+-- STEP 4: Enable Config --
+
+  sudo ln -s /etc/nginx/sites-available/pi-node /etc/nginx/sites-enabled/
+  sudo nginx -t
+  sudo systemctl reload nginx
+
+-- STEP 5: Open Ports in Firewall --
+
+  sudo ufw allow 80/tcp
+  sudo ufw allow 443/tcp
+  sudo ufw reload
+  sudo ufw status
+
+Also open ports 80 and 443 in your VPS provider's web panel (Contabo etc.)
+
+-- STEP 6: Get Free SSL Certificate --
+
+  sudo certbot --nginx -d node1.eazydev.com.ng
+
+Follow prompts:
+  - Enter email address
+  - Agree to terms (Y)
+  - Share email with EFF (Y or N, your choice)
+  - Certbot auto-configures HTTPS
+
+Expected output:
+  Successfully received certificate
+  Congratulations! HTTPS enabled on https://node1.eazydev.com.ng
+
+-- STEP 7: Update Dashboard Node URL --
+
+Change your node URL from:
+  http://153.75.245.184:31401
+To:
+  https://node1.eazydev.com.ng
+
+
+================================================================================
+SECTION 3 — ERRORS DURING SSL SETUP AND FIXES
+================================================================================
+
+ERROR: Certbot failed — Timeout during connect (likely firewall problem)
+  Detail: Fetching http://node1.eazydev.com.ng/.well-known/acme-challenge/...
+          Timeout during connect
+
+CAUSE:  Port 80 was blocked by UFW firewall
+
+FIX:
+  sudo ufw allow 80/tcp
+  sudo ufw allow 443/tcp
+  sudo ufw reload
+  sudo certbot --nginx -d node1.eazydev.com.ng
+
+-----------------------------------------------------------------------
+
+ERROR: Mixed Content still blocked after SSL — Access-Control-Allow-Origin
+  contains multiple values 'https://pinodes.eazydev.com.ng, *'
+  but only one is allowed
+
+CAUSE:  Both Nginx AND Horizon were sending CORS headers — duplicate headers.
+        Nginx had these lines in config:
+          add_header Access-Control-Allow-Origin "*" always;
+          add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+          add_header Access-Control-Allow-Headers "*" always;
+        Horizon also sends its own CORS header.
+        Result: browser gets two conflicting headers and blocks the request.
+
+FIX:    Remove the add_header lines from Nginx config.
+        Let Horizon send the CORS header alone.
+
+  sudo nano /etc/nginx/sites-available/pi-node
+
+Remove the 3 add_header lines, save, then:
+
+  sudo nginx -t
+  sudo systemctl reload nginx
+
+Verify only ONE CORS header is sent:
+
+  curl -I https://node1.eazydev.com.ng/ | grep -i "access-control"
+
+Should show exactly one line:
+  access-control-allow-origin: *
+
+
+================================================================================
+SECTION 4 — SOLUTION 2: CORS PROXY (QUICK FIX — NO VPS CONFIG NEEDED)
+================================================================================
+
+If you don't want to set up SSL on your VPS, use a free CORS proxy.
+The proxy converts HTTP requests to HTTPS on the fly.
+
+Add this to your dashboard JavaScript:
+
+  const CORS_PROXY = "https://corsproxy.io/?";
+
+  function nodeUrl(url) {
+    if (!url) return "";
+    // Route HTTP nodes through proxy, HTTPS nodes connect directly
+    if (url.startsWith("http://")) return CORS_PROXY + encodeURIComponent(url + "/");
+    return url + "/";
+  }
+
+Then use nodeUrl() in all fetch calls:
+
+  // Instead of:
+  fetch(node.url + "/", { ... })
+
+  // Use:
+  fetch(nodeUrl(node.url), { ... })
+
+How it works:
+  http://153.75.245.184:31401
+  → https://corsproxy.io/?http%3A%2F%2F153.75.245.184%3A31401%2F
+
+The proxy fetches the HTTP endpoint and returns it as HTTPS.
+The browser sees HTTPS → HTTPS and allows it.
+
+Pros:   No server config needed, works immediately
+Cons:   Depends on corsproxy.io being available
+        Slightly slower (extra hop)
+        Not suitable for sensitive/private data
+
+
+================================================================================
+SECTION 5 — CORS ERROR FROM DUPLICATE HEADERS IN HTML FILE
+================================================================================
+
+ERROR: Access-Control-Allow-Origin header contains multiple values
+CAUSE: The dashboard HTML itself was also setting CORS headers in fetch options
+       which combined with the server headers to create duplicates.
+
+FIX:   Remove mode: "cors" from fetch if server already sends CORS headers.
+       Use cache: "no-store" instead to prevent caching issues:
+
+  fetch(nodeUrl(url), {
+    signal: AbortSignal.timeout(12000),
+    cache: "no-store"
+  })
+
+
+================================================================================
+SECTION 6 — SSL CERTIFICATE AUTO-RENEWAL
+================================================================================
+
+Certbot sets up auto-renewal automatically. Verify it works:
+
+  sudo certbot renew --dry-run
+
+Certificate expires every 90 days but auto-renews at 60 days.
+Check renewal timer:
+
+  sudo systemctl status certbot.timer
+
+
+================================================================================
+SECTION 7 — COMPLETE NGINX CONFIG (FINAL WORKING VERSION)
+================================================================================
+
+File: /etc/nginx/sites-available/pi-node
+
+  server {
+      listen 80;
+      server_name node1.eazydev.com.ng;
+      location / {
+          proxy_pass http://127.0.0.1:31401;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          # NO add_header here — Horizon handles CORS
+      }
+  }
+
+Note: Certbot will add SSL config automatically after running certbot command.
+The final file will look like:
+
+  server {
+      listen 443 ssl;
+      server_name node1.eazydev.com.ng;
+      ssl_certificate /etc/letsencrypt/live/node1.eazydev.com.ng/fullchain.pem;
+      ssl_certificate_key /etc/letsencrypt/live/node1.eazydev.com.ng/privkey.pem;
+      ...
+      location / {
+          proxy_pass http://127.0.0.1:31401;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+      }
+  }
+
+  server {
+      listen 80;
+      server_name node1.eazydev.com.ng;
+      return 301 https://$host$request_uri;
+  }
+
+
+================================================================================
+SECTION 8 — SUMMARY: WHICH APPROACH TO USE
+================================================================================
+
+  Approach              Works on cPanel   Speed    Setup Time   Reliability
+  --------              ---------------   -----    ----------   -----------
+  CORS Proxy            YES               Slower   0 mins       Depends on proxy
+  Nginx + SSL on VPS    YES               Fast     10 mins      Best
+  Host dashboard on VPS YES (HTTP only)   Fast     0 mins       No HTTPS
+
+  Recommendation: Use Nginx + SSL if you want best performance and reliability.
+  Use CORS Proxy if you want the quickest setup.
+
+
+================================================================================
+END OF GUIDE
+================================================================================

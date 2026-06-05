@@ -1,0 +1,566 @@
+================================================================================
+        PI NETWORK PRIVATE NODE — COMPLETE BEGINNER GUIDE
+        Written from real setup experience — errors included
+        Image: pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+================================================================================
+
+WHAT IS THIS?
+-------------
+Pi Network's public API (api.mainnet.minepi.com) has rate limits.
+If you run bots or apps on Pi Network, you will hit those limits quickly.
+
+This guide helps you run your OWN private Pi node on a VPS server.
+Once running, your node works exactly like api.mainnet.minepi.com
+but with NO rate limits and full control.
+
+Your node address will be: http://YOUR_VPS_IP:31401/
+
+
+WHAT YOU NEED BEFORE STARTING
+------------------------------
+- A VPS server running Ubuntu 20.04 or 22.04
+- Minimum 8GB RAM (4GB works with swap — see troubleshooting)
+- Minimum 200GB SSD storage
+- SSH access to your server
+- Basic knowledge of copy-pasting commands into terminal
+
+
+================================================================================
+SECTION 1 — INSTALL DOCKER
+================================================================================
+
+Docker is the software that runs the Pi node in a container.
+Think of it like a box that holds everything the node needs.
+
+-- Fix hostname warning first (prevents annoying error messages) --
+
+echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+
+-- Install Docker and tools --
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install docker.io docker-compose git python3-pip -y
+sudo systemctl enable docker
+sudo systemctl start docker
+docker --version
+
+-- Expected output --
+Docker version 24.x.x, build xxxxxxx
+
+
+================================================================================
+SECTION 2 — GENERATE YOUR NODE KEYPAIR
+================================================================================
+
+Your node needs its own identity on the Pi/Stellar network.
+This is just an ID — it is NOT a wallet and has NO funds attached.
+Private key = Secret key (same thing, two names)
+
+-- Install Python Stellar library --
+
+pip3 install stellar-sdk
+
+-- Generate keypair --
+
+python3 -c "
+from stellar_sdk import Keypair
+kp = Keypair.random()
+print('Public Key:', kp.public_key)
+print('Secret Key:', kp.secret)
+"
+
+-- Example output --
+Public Key:  GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+Secret Key:  SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+
+!! SAVE BOTH KEYS IN A SAFE PLACE !!
+Use the Secret Key (starts with S) as NODE_PRIVATE_KEY in the next step.
+
+
+================================================================================
+SECTION 3 — CREATE PROJECT FOLDER
+================================================================================
+
+This creates all the folders your node needs to store data.
+
+mkdir -p ~/pi-node/data/stellar
+mkdir -p ~/pi-node/data/supervisor_logs
+mkdir -p ~/pi-node/data/history
+cd ~/pi-node
+
+
+================================================================================
+SECTION 4 — CREATE .env FILE
+================================================================================
+
+This file holds your passwords and keys.
+Replace the values with your own.
+
+nano .env
+
+-- Paste this inside the file --
+
+POSTGRES_PASSWORD=YourStrongPasswordHere
+NODE_PRIVATE_KEY=SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+POSTGRES_HOST=127.0.0.1
+
+-- Save and exit --
+Press Ctrl+X then Y then Enter
+
+
+================================================================================
+SECTION 5 — CREATE docker-compose.yml
+================================================================================
+
+This file tells Docker how to run your node.
+
+nano docker-compose.yml
+
+-- Paste this inside the file --
+
+version: "3.3"
+services:
+  mainnet:
+    image: pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+    container_name: mainnet
+    env_file:
+      - ./.env
+    volumes:
+      - ./data/stellar:/opt/stellar
+      - ./data/supervisor_logs:/var/log/supervisor
+      - ./data/history:/history
+    ports:
+      - "0.0.0.0:31401:8000"
+      - "0.0.0.0:31402:31402"
+      - "0.0.0.0:31403:1570"
+    restart: unless-stopped
+    command: --mainnet --enable-auto-migrations
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+
+-- Save and exit --
+Press Ctrl+X then Y then Enter
+
+
+================================================================================
+SECTION 6 — OPEN FIREWALL PORTS
+================================================================================
+
+This allows outside connections to reach your node.
+
+sudo ufw allow 31401/tcp
+sudo ufw allow 31402/tcp
+sudo ufw enable
+sudo ufw reload
+sudo ufw status
+
+NOTE: If your VPS is on a cloud provider (Contabo, Hetzner, DigitalOcean,
+AWS etc.) you ALSO need to open port 31401 in their web control panel.
+UFW alone is not enough on cloud VPS providers.
+
+
+================================================================================
+SECTION 7 — DISABLE IPv6 (VERY IMPORTANT)
+================================================================================
+
+Without this step, PostgreSQL inside the container cannot connect
+and your node will crash with:
+"ping failed: failed to connect to DB after 30 attempts"
+
+-- Disable IPv6 now --
+
+sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+
+-- Verify (must print 1) --
+
+cat /proc/sys/net/ipv6/conf/all/disable_ipv6
+
+-- Make it permanent (survives reboot) --
+
+echo "net.ipv6.conf.all.disable_ipv6 = 1" | sudo tee -a /etc/sysctl.conf
+echo "net.ipv6.conf.default.disable_ipv6 = 1" | sudo tee -a /etc/sysctl.conf
+echo "net.ipv6.conf.lo.disable_ipv6 = 1" | sudo tee -a /etc/sysctl.conf
+sudo sysctl -p
+
+
+================================================================================
+SECTION 8 — ADD SWAP SPACE (IMPORTANT FOR LOW RAM SERVERS)
+================================================================================
+
+If your server has less than 8GB RAM, you MUST add swap.
+Without swap, stellar-core will be killed by the OS (SIGKILL error).
+
+-- Check your RAM first --
+
+free -h
+
+-- If available memory is less than 2GB, add swap --
+
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+-- Verify swap is active --
+
+free -h
+
+-- Expected output --
+Swap: 4.0G   0B   4.0G
+
+
+================================================================================
+SECTION 9 — PULL THE CORRECT DOCKER IMAGE
+================================================================================
+
+IMPORTANT: Use hyphens (-) not underscores (_) in the image name.
+Wrong:   organization_mainnet-v1.3-p19.6   (old, protocol 19)
+Correct: organization-mainnet-v1.0-p22.1   (latest, protocol 22)
+
+docker pull pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+
+-- This may take a few minutes depending on your connection --
+
+
+================================================================================
+SECTION 10 — FIRST RUN (WATCH FOR ERRORS)
+================================================================================
+
+Run interactively first so you can see if anything goes wrong.
+
+cd ~/pi-node
+docker-compose up
+
+-- Wait and watch the logs --
+You need to see all 3 of these lines before continuing:
+
+  INFO success: postgresql entered RUNNING state
+  INFO success: stellar-core entered RUNNING state
+  INFO success: horizon entered RUNNING state
+
+-- Once you see all 3, press Ctrl+C to stop --
+
+
+================================================================================
+SECTION 11 — RUN IN BACKGROUND
+================================================================================
+
+Now run the node in the background so it keeps running
+even when you close your terminal.
+
+docker-compose up -d
+
+-- Verify it is running --
+
+docker ps
+
+-- You should see container named "mainnet" with status "Up X minutes" --
+
+
+================================================================================
+SECTION 12 — CHECK IF NODE IS WORKING
+================================================================================
+
+-- Test from your VPS --
+
+curl -s http://localhost:31401/ | python3 -m json.tool
+
+-- Test from your phone or browser --
+
+http://YOUR_VPS_IP:31401/
+
+-- You will see one of two responses --
+
+RESPONSE 1 — Still syncing (normal for first few hours):
+{
+  "title": "Still Ingesting",
+  "status": 503
+}
+
+RESPONSE 2 — Working but not fully synced yet:
+{
+  "ingest_latest_ledger": 24500000,   <- climbing up
+  "core_latest_ledger": 24500000,
+  "core_synced": false
+}
+
+RESPONSE 3 — Fully synced and ready:
+{
+  "ingest_latest_ledger": 26377096,   <- matches Pi mainnet
+  "core_latest_ledger": 26377096,
+  "core_synced": true                 <- THIS IS WHAT YOU WANT
+}
+
+
+================================================================================
+SECTION 13 — HOW TO KNOW WHEN SYNC IS COMPLETE
+================================================================================
+
+Run this command to compare your node vs Pi mainnet:
+
+echo "=== YOUR NODE ===" && curl -s http://localhost:31401/ | python3 -m json.tool | grep ingest_latest_ledger && echo "=== PI MAINNET ===" && curl -s https://api.mainnet.minepi.com | python3 -m json.tool | grep ingest_latest_ledger
+
+-- Still syncing --
+YOUR NODE:    "ingest_latest_ledger": 24500000
+PI MAINNET:   "ingest_latest_ledger": 26377096
+
+-- Fully synced --
+YOUR NODE:    "ingest_latest_ledger": 26377096
+PI MAINNET:   "ingest_latest_ledger": 26377096
+
+-- Auto watch every 30 seconds --
+
+watch -n 30 'echo "YOUR NODE:" && curl -s http://localhost:31401/ | python3 -m json.tool | grep ingest_latest_ledger && echo "PI MAINNET:" && curl -s https://api.mainnet.minepi.com | python3 -m json.tool | grep ingest_latest_ledger'
+
+-- Sync time estimate --
+8GB RAM / SSD    →   4-8 hours
+4GB RAM + swap   →   12-24 hours
+Low spec         →   24-48 hours
+
+
+================================================================================
+SECTION 14 — USING YOUR NODE IN PYTHON BOTS
+================================================================================
+
+-- Install SDK --
+
+pip3 install stellar-sdk
+
+-- Basic usage --
+
+from stellar_sdk import Server
+
+# Point to YOUR node instead of Pi mainnet
+server = Server("http://YOUR_VPS_IP:31401")
+
+# Check an account
+account = server.accounts().account_id("GXXXXXXXXXXXXXXX").call()
+print(account)
+
+-- Remove rate limits in Horizon config --
+
+Add this to your .env file:
+
+HORIZON_PER_HOUR_RATE_LIMIT=0
+HORIZON_MAX_DB_CONNECTIONS=50
+
+Then restart:
+
+docker-compose restart
+
+
+================================================================================
+SECTION 15 — CREATING A NEW PI ACCOUNT
+================================================================================
+
+You CANNOT create accounts directly on your node.
+You need an existing funded Pi account to activate a new one.
+
+from stellar_sdk import Server, Keypair, TransactionBuilder, Network
+
+server = Server("http://YOUR_VPS_IP:31401")
+
+# Generate new account
+new_account = Keypair.random()
+print("New Address:", new_account.public_key)
+print("New Secret:",  new_account.secret)
+
+# Activate it by sending minimum 1 Pi from existing account
+source_keypair = Keypair.from_secret("SXXXXXXX_EXISTING_FUNDED_ACCOUNT")
+source_account = server.load_account(source_keypair.public_key)
+
+tx = (
+    TransactionBuilder(
+        source_account=source_account,
+        network_passphrase="Pi Network",
+        base_fee=100
+    )
+    .append_create_account_op(
+        destination=new_account.public_key,
+        starting_balance="1"
+    )
+    .build()
+)
+
+tx.sign(source_keypair)
+response = server.submit_transaction(tx)
+print(response)
+
+
+================================================================================
+SECTION 16 — MANAGEMENT COMMANDS (DAY TO DAY)
+================================================================================
+
+-- View live logs --
+docker logs mainnet -f
+
+-- View last 50 log lines --
+docker logs mainnet --tail=50
+
+-- Check services inside container --
+docker exec -it mainnet supervisorctl status
+
+-- Stop node --
+docker-compose down
+
+-- Start node --
+docker-compose up -d
+
+-- Restart node --
+docker-compose restart
+
+-- Check running containers --
+docker ps
+
+-- Check all containers including stopped --
+docker ps -a
+
+-- Check RAM usage --
+free -h
+
+-- Check what Docker is using --
+docker stats mainnet --no-stream
+
+
+================================================================================
+SECTION 17 — ERRORS AND SOLUTIONS
+================================================================================
+
+ERROR: sudo: unable to resolve host xxx.vm
+CAUSE:  VPS hostname not in /etc/hosts
+FIX:    echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+
+-----------------------------------------------------------------------
+
+ERROR: 'name' does not match any of the regexes '^x-'
+CAUSE:  Old docker-compose does not support 'name:' field
+FIX:    Remove 'name: pi-node' from docker-compose.yml
+        Add 'version: "3.3"' at the top instead
+
+-----------------------------------------------------------------------
+
+ERROR: ping failed: failed to connect to DB after 30 attempts
+       dial tcp [::1]:5432 connect: connection refused
+CAUSE:  PostgreSQL binding to IPv6 instead of IPv4
+FIX:    sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+        sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+        sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+        sudo rm -rf ~/pi-node/data/stellar/*
+        docker-compose up
+
+-----------------------------------------------------------------------
+
+ERROR: container name "/pi-node-fix" is already in use
+CAUSE:  Old stopped container still exists with same name
+FIX:    docker rm -f pi-node-fix
+        docker rm -f pi-node
+        docker rm -f mainnet
+
+-----------------------------------------------------------------------
+
+ERROR: stellar-core exited (terminated by SIGKILL; not expected)
+CAUSE:  Not enough RAM — OS is killing stellar-core to free memory
+FIX:    Add swap space:
+        sudo fallocate -l 4G /swapfile
+        sudo chmod 600 /swapfile
+        sudo mkswap /swapfile
+        sudo swapon /swapfile
+        echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+        docker-compose restart
+
+-----------------------------------------------------------------------
+
+ERROR: failed to pull image — not found
+CAUSE:  Wrong image tag name (underscore vs hyphen)
+FIX:    Use:  organization-mainnet-v1.0-p22.1  (hyphens)
+        NOT:  organization_mainnet-v1.3-p19.6  (underscores, old)
+
+-----------------------------------------------------------------------
+
+ERROR: ingest_latest_ledger stays at 0
+CAUSE:  Two possible reasons:
+        1. Node just started — stellar-core must sync first
+        2. stellar-core keeps crashing (check logs)
+FIX:    docker logs mainnet --tail=50
+        Look for SIGKILL errors → add swap (see above)
+        If no errors → just wait, it will climb once core syncs
+
+-----------------------------------------------------------------------
+
+ERROR: 503 Still Ingesting
+CAUSE:  Normal — node is syncing the ledger
+FIX:    Just wait. Check progress with comparison command in Section 13
+
+-----------------------------------------------------------------------
+
+ERROR: curl: (56) Recv failure: Connection reset by peer
+CAUSE:  Horizon never started because migration or DB failed
+FIX:    Check logs: docker logs mainnet --tail=50
+        Most likely IPv6 or RAM issue — see fixes above
+
+
+================================================================================
+SECTION 18 — FULL CLEAN RESET (IF EVERYTHING BREAKS)
+================================================================================
+
+cd ~/pi-node
+docker-compose down
+docker rm -f mainnet 2>/dev/null
+sudo rm -rf ./data/stellar/*
+sudo rm -rf ./data/supervisor_logs/*
+sudo rm -rf ./data/history/*
+
+sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+
+docker-compose up -d
+docker logs mainnet -f
+
+
+================================================================================
+SECTION 19 — FILE STRUCTURE REFERENCE
+================================================================================
+
+~/pi-node/
+├── .env                    ← passwords and keys (keep private)
+├── docker-compose.yml      ← node configuration
+└── data/
+    ├── stellar/            ← blockchain data + PostgreSQL
+    ├── supervisor_logs/    ← service logs
+    └── history/            ← ledger history archive
+
+
+================================================================================
+SECTION 20 — PORT REFERENCE
+================================================================================
+
+Port  | Purpose                   | Open to public?
+------|---------------------------|----------------
+31401 | Horizon API (main port)   | YES
+31402 | Stellar Core peer         | Optional
+31403 | History archive           | Optional
+5432  | PostgreSQL database       | NEVER
+6060  | Horizon admin panel       | NO
+11626 | Stellar-core admin        | NO
+
+
+================================================================================
+QUICK REFERENCE CARD
+================================================================================
+
+Start node:          docker-compose up -d
+Stop node:           docker-compose down
+Restart node:        docker-compose restart
+Watch logs:          docker logs mainnet -f
+Check sync:          curl -s http://localhost:31401/ | python3 -m json.tool
+Full reset:          see Section 18
+Your API endpoint:   http://YOUR_VPS_IP:31401/
+
+
+================================================================================
+END OF GUIDE
+================================================================================

@@ -1,0 +1,1024 @@
+================================================================================
+        PI NETWORK PRIVATE NODE — COMPLETE BEGINNER GUIDE
+        Written from real setup experience — errors included
+        Image: pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+================================================================================
+
+WHAT IS THIS?
+-------------
+Pi Network's public API (api.mainnet.minepi.com) has rate limits.
+If you run bots or apps on Pi Network, you will hit those limits quickly.
+
+This guide helps you run your OWN private Pi node on a VPS server.
+Once running, your node works exactly like api.mainnet.minepi.com
+but with NO rate limits and full control.
+
+Your node address will be: http://YOUR_VPS_IP:31401/
+
+
+WHAT YOU NEED BEFORE STARTING
+------------------------------
+- A VPS server running Ubuntu 20.04 or 22.04
+- Minimum 8GB RAM (4GB works with swap — see troubleshooting)
+- Minimum 200GB SSD storage
+- SSH access to your server
+- Basic knowledge of copy-pasting commands into terminal
+
+
+================================================================================
+SECTION 1 — INSTALL DOCKER
+================================================================================
+
+Docker is the software that runs the Pi node in a container.
+Think of it like a box that holds everything the node needs.
+
+-- Fix hostname warning first (prevents annoying error messages) --
+
+echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+
+-- Install Docker and tools --
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install docker.io docker-compose git python3-pip -y
+sudo systemctl enable docker
+sudo systemctl start docker
+docker --version
+
+-- Expected output --
+Docker version 24.x.x, build xxxxxxx
+
+
+================================================================================
+SECTION 2 — GENERATE YOUR NODE KEYPAIR
+================================================================================
+
+Your node needs its own identity on the Pi/Stellar network.
+This is just an ID — it is NOT a wallet and has NO funds attached.
+Private key = Secret key (same thing, two names)
+
+-- Install Python Stellar library --
+
+pip3 install stellar-sdk
+
+-- Generate keypair --
+
+python3 -c "
+from stellar_sdk import Keypair
+kp = Keypair.random()
+print('Public Key:', kp.public_key)
+print('Secret Key:', kp.secret)
+"
+
+-- Example output --
+Public Key:  GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+Secret Key:  SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+
+!! SAVE BOTH KEYS IN A SAFE PLACE !!
+Use the Secret Key (starts with S) as NODE_PRIVATE_KEY in the next step.
+
+
+================================================================================
+SECTION 3 — CREATE PROJECT FOLDER
+================================================================================
+
+This creates all the folders your node needs to store data.
+
+mkdir -p ~/pi-node/data/stellar
+mkdir -p ~/pi-node/data/supervisor_logs
+mkdir -p ~/pi-node/data/history
+cd ~/pi-node
+
+
+================================================================================
+SECTION 4 — CREATE .env FILE
+================================================================================
+
+This file holds your passwords and keys.
+Replace the values with your own.
+
+nano .env
+
+-- Paste this inside the file --
+
+POSTGRES_PASSWORD=YourStrongPasswordHere
+NODE_PRIVATE_KEY=SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+POSTGRES_HOST=127.0.0.1
+
+-- Save and exit --
+Press Ctrl+X then Y then Enter
+
+
+================================================================================
+SECTION 5 — CREATE docker-compose.yml
+================================================================================
+
+This file tells Docker how to run your node.
+
+nano docker-compose.yml
+
+-- Paste this inside the file --
+
+version: "3.3"
+services:
+  mainnet:
+    image: pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+    container_name: mainnet
+    env_file:
+      - ./.env
+    volumes:
+      - ./data/stellar:/opt/stellar
+      - ./data/supervisor_logs:/var/log/supervisor
+      - ./data/history:/history
+    ports:
+      - "0.0.0.0:31401:8000"
+      - "0.0.0.0:31402:31402"
+      - "0.0.0.0:31403:1570"
+    restart: unless-stopped
+    command: --mainnet --enable-auto-migrations
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+
+-- Save and exit --
+Press Ctrl+X then Y then Enter
+
+
+================================================================================
+SECTION 6 — OPEN FIREWALL PORTS
+================================================================================
+
+This allows outside connections to reach your node.
+
+sudo ufw allow 31401/tcp
+sudo ufw allow 31402/tcp
+sudo ufw enable
+sudo ufw reload
+sudo ufw status
+
+NOTE: If your VPS is on a cloud provider (Contabo, Hetzner, DigitalOcean,
+AWS etc.) you ALSO need to open port 31401 in their web control panel.
+UFW alone is not enough on cloud VPS providers.
+
+
+================================================================================
+SECTION 7 — DISABLE IPv6 (VERY IMPORTANT)
+================================================================================
+
+Without this step, PostgreSQL inside the container cannot connect
+and your node will crash with:
+"ping failed: failed to connect to DB after 30 attempts"
+
+-- Disable IPv6 now --
+
+sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+
+-- Verify (must print 1) --
+
+cat /proc/sys/net/ipv6/conf/all/disable_ipv6
+
+-- Make it permanent (survives reboot) --
+
+echo "net.ipv6.conf.all.disable_ipv6 = 1" | sudo tee -a /etc/sysctl.conf
+echo "net.ipv6.conf.default.disable_ipv6 = 1" | sudo tee -a /etc/sysctl.conf
+echo "net.ipv6.conf.lo.disable_ipv6 = 1" | sudo tee -a /etc/sysctl.conf
+sudo sysctl -p
+
+
+================================================================================
+SECTION 8 — ADD SWAP SPACE (IMPORTANT FOR LOW RAM SERVERS)
+================================================================================
+
+If your server has less than 8GB RAM, you MUST add swap.
+Without swap, stellar-core will be killed by the OS (SIGKILL error).
+
+-- Check your RAM first --
+
+free -h
+
+-- If available memory is less than 2GB, add swap --
+
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+-- Verify swap is active --
+
+free -h
+
+-- Expected output --
+Swap: 4.0G   0B   4.0G
+
+
+================================================================================
+SECTION 9 — PULL THE CORRECT DOCKER IMAGE
+================================================================================
+
+IMPORTANT: Use hyphens (-) not underscores (_) in the image name.
+Wrong:   organization_mainnet-v1.3-p19.6   (old, protocol 19)
+Correct: organization-mainnet-v1.0-p22.1   (latest, protocol 22)
+
+docker pull pinetwork/pi-node-docker:organization-mainnet-v1.0-p22.1
+
+-- This may take a few minutes depending on your connection --
+
+
+================================================================================
+SECTION 10 — FIRST RUN (WATCH FOR ERRORS)
+================================================================================
+
+Run interactively first so you can see if anything goes wrong.
+
+cd ~/pi-node
+docker-compose up
+
+-- Wait and watch the logs --
+You need to see all 3 of these lines before continuing:
+
+  INFO success: postgresql entered RUNNING state
+  INFO success: stellar-core entered RUNNING state
+  INFO success: horizon entered RUNNING state
+
+-- Once you see all 3, press Ctrl+C to stop --
+
+
+================================================================================
+SECTION 11 — RUN IN BACKGROUND
+================================================================================
+
+Now run the node in the background so it keeps running
+even when you close your terminal.
+
+docker-compose up -d
+
+-- Verify it is running --
+
+docker ps
+
+-- You should see container named "mainnet" with status "Up X minutes" --
+
+
+================================================================================
+SECTION 12 — CHECK IF NODE IS WORKING
+================================================================================
+
+-- Test from your VPS --
+
+curl -s http://localhost:31401/ | python3 -m json.tool
+
+-- Test from your phone or browser --
+
+http://YOUR_VPS_IP:31401/
+
+-- You will see one of two responses --
+
+RESPONSE 1 — Still syncing (normal for first few hours):
+{
+  "title": "Still Ingesting",
+  "status": 503
+}
+
+RESPONSE 2 — Working but not fully synced yet:
+{
+  "ingest_latest_ledger": 24500000,   <- climbing up
+  "core_latest_ledger": 24500000,
+  "core_synced": false
+}
+
+RESPONSE 3 — Fully synced and ready:
+{
+  "ingest_latest_ledger": 26377096,   <- matches Pi mainnet
+  "core_latest_ledger": 26377096,
+  "core_synced": true                 <- THIS IS WHAT YOU WANT
+}
+
+
+================================================================================
+SECTION 13 — HOW TO KNOW WHEN SYNC IS COMPLETE
+================================================================================
+
+Run this command to compare your node vs Pi mainnet:
+
+echo "=== YOUR NODE ===" && curl -s http://localhost:31401/ | python3 -m json.tool | grep ingest_latest_ledger && echo "=== PI MAINNET ===" && curl -s https://api.mainnet.minepi.com | python3 -m json.tool | grep ingest_latest_ledger
+
+-- Still syncing --
+YOUR NODE:    "ingest_latest_ledger": 24500000
+PI MAINNET:   "ingest_latest_ledger": 26377096
+
+-- Fully synced --
+YOUR NODE:    "ingest_latest_ledger": 26377096
+PI MAINNET:   "ingest_latest_ledger": 26377096
+
+-- Auto watch every 30 seconds --
+
+watch -n 30 'echo "YOUR NODE:" && curl -s http://localhost:31401/ | python3 -m json.tool | grep ingest_latest_ledger && echo "PI MAINNET:" && curl -s https://api.mainnet.minepi.com | python3 -m json.tool | grep ingest_latest_ledger'
+
+-- Sync time estimate --
+8GB RAM / SSD    →   4-8 hours
+4GB RAM + swap   →   12-24 hours
+Low spec         →   24-48 hours
+
+
+================================================================================
+SECTION 14 — USING YOUR NODE IN PYTHON BOTS
+================================================================================
+
+-- Install SDK --
+
+pip3 install stellar-sdk
+
+-- Basic usage --
+
+from stellar_sdk import Server
+
+# Point to YOUR node instead of Pi mainnet
+server = Server("http://YOUR_VPS_IP:31401")
+
+# Check an account
+account = server.accounts().account_id("GXXXXXXXXXXXXXXX").call()
+print(account)
+
+-- Remove rate limits in Horizon config --
+
+Add this to your .env file:
+
+HORIZON_PER_HOUR_RATE_LIMIT=0
+HORIZON_MAX_DB_CONNECTIONS=50
+
+Then restart:
+
+docker-compose restart
+
+
+================================================================================
+SECTION 15 — CREATING A NEW PI ACCOUNT
+================================================================================
+
+You CANNOT create accounts directly on your node.
+You need an existing funded Pi account to activate a new one.
+
+from stellar_sdk import Server, Keypair, TransactionBuilder, Network
+
+server = Server("http://YOUR_VPS_IP:31401")
+
+# Generate new account
+new_account = Keypair.random()
+print("New Address:", new_account.public_key)
+print("New Secret:",  new_account.secret)
+
+# Activate it by sending minimum 1 Pi from existing account
+source_keypair = Keypair.from_secret("SXXXXXXX_EXISTING_FUNDED_ACCOUNT")
+source_account = server.load_account(source_keypair.public_key)
+
+tx = (
+    TransactionBuilder(
+        source_account=source_account,
+        network_passphrase="Pi Network",
+        base_fee=100
+    )
+    .append_create_account_op(
+        destination=new_account.public_key,
+        starting_balance="1"
+    )
+    .build()
+)
+
+tx.sign(source_keypair)
+response = server.submit_transaction(tx)
+print(response)
+
+
+================================================================================
+SECTION 16 — MANAGEMENT COMMANDS (DAY TO DAY)
+================================================================================
+
+-- View live logs --
+docker logs mainnet -f
+
+-- View last 50 log lines --
+docker logs mainnet --tail=50
+
+-- Check services inside container --
+docker exec -it mainnet supervisorctl status
+
+-- Stop node --
+docker-compose down
+
+-- Start node --
+docker-compose up -d
+
+-- Restart node --
+docker-compose restart
+
+-- Check running containers --
+docker ps
+
+-- Check all containers including stopped --
+docker ps -a
+
+-- Check RAM usage --
+free -h
+
+-- Check what Docker is using --
+docker stats mainnet --no-stream
+
+
+================================================================================
+SECTION 17 — ERRORS AND SOLUTIONS
+================================================================================
+
+ERROR: sudo: unable to resolve host xxx.vm
+CAUSE:  VPS hostname not in /etc/hosts
+FIX:    echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+
+-----------------------------------------------------------------------
+
+ERROR: 'name' does not match any of the regexes '^x-'
+CAUSE:  Old docker-compose does not support 'name:' field
+FIX:    Remove 'name: pi-node' from docker-compose.yml
+        Add 'version: "3.3"' at the top instead
+
+-----------------------------------------------------------------------
+
+ERROR: ping failed: failed to connect to DB after 30 attempts
+       dial tcp [::1]:5432 connect: connection refused
+CAUSE:  PostgreSQL binding to IPv6 instead of IPv4
+FIX:    sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+        sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+        sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+        sudo rm -rf ~/pi-node/data/stellar/*
+        docker-compose up
+
+-----------------------------------------------------------------------
+
+ERROR: container name "/pi-node-fix" is already in use
+CAUSE:  Old stopped container still exists with same name
+FIX:    docker rm -f pi-node-fix
+        docker rm -f pi-node
+        docker rm -f mainnet
+
+-----------------------------------------------------------------------
+
+ERROR: stellar-core exited (terminated by SIGKILL; not expected)
+CAUSE:  Not enough RAM — OS is killing stellar-core to free memory
+FIX:    Add swap space:
+        sudo fallocate -l 4G /swapfile
+        sudo chmod 600 /swapfile
+        sudo mkswap /swapfile
+        sudo swapon /swapfile
+        echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+        docker-compose restart
+
+-----------------------------------------------------------------------
+
+ERROR: failed to pull image — not found
+CAUSE:  Wrong image tag name (underscore vs hyphen)
+FIX:    Use:  organization-mainnet-v1.0-p22.1  (hyphens)
+        NOT:  organization_mainnet-v1.3-p19.6  (underscores, old)
+
+-----------------------------------------------------------------------
+
+ERROR: ingest_latest_ledger stays at 0
+CAUSE:  Two possible reasons:
+        1. Node just started — stellar-core must sync first
+        2. stellar-core keeps crashing (check logs)
+FIX:    docker logs mainnet --tail=50
+        Look for SIGKILL errors → add swap (see above)
+        If no errors → just wait, it will climb once core syncs
+
+-----------------------------------------------------------------------
+
+ERROR: 503 Still Ingesting
+CAUSE:  Normal — node is syncing the ledger
+FIX:    Just wait. Check progress with comparison command in Section 13
+
+-----------------------------------------------------------------------
+
+ERROR: curl: (56) Recv failure: Connection reset by peer
+CAUSE:  Horizon never started because migration or DB failed
+FIX:    Check logs: docker logs mainnet --tail=50
+        Most likely IPv6 or RAM issue — see fixes above
+
+
+================================================================================
+SECTION 18 — FULL CLEAN RESET (IF EVERYTHING BREAKS)
+================================================================================
+
+cd ~/pi-node
+docker-compose down
+docker rm -f mainnet 2>/dev/null
+sudo rm -rf ./data/stellar/*
+sudo rm -rf ./data/supervisor_logs/*
+sudo rm -rf ./data/history/*
+
+sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+
+docker-compose up -d
+docker logs mainnet -f
+
+
+================================================================================
+SECTION 19 — FILE STRUCTURE REFERENCE
+================================================================================
+
+~/pi-node/
+├── .env                    ← passwords and keys (keep private)
+├── docker-compose.yml      ← node configuration
+└── data/
+    ├── stellar/            ← blockchain data + PostgreSQL
+    ├── supervisor_logs/    ← service logs
+    └── history/            ← ledger history archive
+
+
+================================================================================
+SECTION 20 — PORT REFERENCE
+================================================================================
+
+Port  | Purpose                   | Open to public?
+------|---------------------------|----------------
+31401 | Horizon API (main port)   | YES
+31402 | Stellar Core peer         | Optional
+31403 | History archive           | Optional
+5432  | PostgreSQL database       | NEVER
+6060  | Horizon admin panel       | NO
+11626 | Stellar-core admin        | NO
+
+
+================================================================================
+SECTION 21 — REMOVE RATE LIMITS & SPEED TUNING
+================================================================================
+
+By default, Horizon (even on your own node) has a rate limit of:
+  3600 requests per hour per IP = 1 request per second
+
+This will bottleneck your bot. Follow these steps to remove ALL limits.
+
+
+-- Check current rate limit config --
+
+docker exec -it mainnet grep -i "rate" /etc/supervisor/conf.d/horizon.conf 2>/dev/null || \
+docker exec -it mainnet grep -i "rate" /opt/stellar/horizon.env 2>/dev/null || \
+echo "No rate limit config found — checking horizon flags..." && \
+docker exec -it mainnet ps aux | grep horizon
+
+
+-- STEP 1: Update .env file --
+
+cd ~/pi-node
+nano .env
+
+Add these lines to your existing .env:
+
+HORIZON_PER_HOUR_RATE_LIMIT=0
+HORIZON_MAX_DB_CONNECTIONS=50
+HORIZON_ORCA_MAX_DB_CONNECTIONS=50
+HORIZON_CONNECTION_TIMEOUT=55
+HORIZON_HTTP_PORT=8000
+HORIZON_INGEST=true
+
+Full .env should look like this:
+
+POSTGRES_PASSWORD=YourStrongPasswordHere
+NODE_PRIVATE_KEY=SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+POSTGRES_HOST=127.0.0.1
+HORIZON_PER_HOUR_RATE_LIMIT=0
+HORIZON_MAX_DB_CONNECTIONS=50
+HORIZON_ORCA_MAX_DB_CONNECTIONS=50
+HORIZON_CONNECTION_TIMEOUT=55
+HORIZON_HTTP_PORT=8000
+HORIZON_INGEST=true
+
+Save: Ctrl+X then Y then Enter
+
+
+-- STEP 2: Tune PostgreSQL for speed --
+
+docker exec -it mainnet bash
+
+-- Once inside the container run these --
+
+PGCONF=$(find /etc/postgresql -name postgresql.conf)
+
+cat >> $PGCONF << 'EOF'
+max_connections = 300
+shared_buffers = 512MB
+effective_cache_size = 1GB
+work_mem = 8MB
+maintenance_work_mem = 128MB
+synchronous_commit = off
+checkpoint_completion_target = 0.9
+wal_buffers = 32MB
+EOF
+
+supervisorctl restart postgresql
+exit
+
+
+-- STEP 3: Restart node --
+
+cd ~/pi-node
+docker-compose restart
+
+
+-- STEP 4: Verify rate limit is gone --
+
+Run this — all lines must return 200, never 429:
+
+for i in {1..10}; do curl -s -o /dev/null -w "%{http_code}\n" http://localhost:31401/; done
+
+200 = OK — no rate limit
+429 = still rate limited — recheck .env and restart
+
+
+-- Speed comparison --
+
+Setup                          Requests per second
+------                         -------------------
+api.mainnet.minepi.com         ~1/sec per IP (rate limited)
+Your node default              ~1/sec (same default)
+Your node after tuning         Unlimited
+Your node + async Python bot   50 to 200+ per second
+
+
+-- Use async in your bot for maximum speed --
+
+import asyncio
+import aiohttp
+
+NODE = "http://YOUR_VPS_IP:31401"
+
+async def check_account(session, address):
+    async with session.get(f"{NODE}/accounts/{address}") as resp:
+        return await resp.json()
+
+async def check_many(addresses):
+    async with aiohttp.ClientSession() as session:
+        tasks = [check_account(session, addr) for addr in addresses]
+        return await asyncio.gather(*tasks)
+
+# Check 100 accounts at once
+addresses = ["GXXX...", "GYYY...", "GZZZ..."]
+results = asyncio.run(check_many(addresses))
+
+
+-- Load balance across multiple nodes (if you have 5 servers) --
+
+import itertools
+from stellar_sdk import Server
+
+nodes = [
+    "http://SERVER1_IP:31401",
+    "http://SERVER2_IP:31401",
+    "http://SERVER3_IP:31401",
+]
+
+pool = itertools.cycle(nodes)
+
+def get_server():
+    return Server(next(pool))
+
+# Each bot request uses a different node automatically
+
+
+================================================================================
+SECTION 22 — CHECK YOUR VPS CAPACITY
+================================================================================
+
+Run this single command to see everything about your server:
+
+echo "=== CPU ===" && nproc && lscpu | grep -E "Model name|CPU\(s\)|Thread" && \
+echo "=== RAM ===" && free -h && \
+echo "=== DISK ===" && df -h / && \
+echo "=== SWAP ===" && swapon --show && \
+echo "=== DOCKER ===" && docker stats mainnet --no-stream
+
+-- What to look for --
+
+CPU:    More cores = faster sync and more parallel requests
+RAM:    Need at least 8GB for stable operation
+DISK:   Need at least 125GB free for ledger data
+SWAP:   Should be at least 4GB as safety buffer
+Docker: Should not exceed 80% of total RAM
+
+-- Recommended VPS specs for Pi Node --
+
+Minimum:     4 core / 8GB RAM  / 200GB SSD
+Recommended: 4 core / 16GB RAM / 500GB SSD
+
+
+================================================================================
+SECTION 23 — UPGRADE VPS AND RE-TUNE POSTGRESQL
+================================================================================
+
+After upgrading your VPS, retune PostgreSQL to use the new RAM.
+Skipping this means your node runs with old low settings on new hardware.
+
+-- STEP 1: Check new RAM available --
+
+free -h
+
+-- STEP 2: Increase swap to 4GB (if not already done) --
+
+sudo swapoff /dev/sda3 2>/dev/null
+sudo swapoff /swapfile 2>/dev/null
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+free -h
+
+-- STEP 3: Enter container --
+
+docker exec -it mainnet bash
+
+-- STEP 4: Find ALL postgresql.conf files --
+
+IMPORTANT: There are multiple config files inside the container.
+You must edit the correct active one or changes will not apply.
+
+find / -name postgresql.conf 2>/dev/null | xargs grep max_connections
+
+-- You will see something like this --
+
+/opt/stellar-default/common/postgresql/etc/postgresql.conf:max_connections = 200   <- ACTIVE
+/opt/stellar/postgresql/data/postgresql.conf:max_connections = 100
+/opt/stellar/postgresql/etc/postgresql.conf:max_connections = 200                  <- ACTIVE
+/etc/postgresql/12/main/postgresql.conf:max_connections = 500                      <- wrong file
+
+The ACTIVE files are:
+  /opt/stellar/postgresql/etc/postgresql.conf
+  /opt/stellar-default/common/postgresql/etc/postgresql.conf
+
+-- STEP 5: Edit all active config files --
+
+sed -i 's/max_connections = 200/max_connections = 500/' /opt/stellar/postgresql/etc/postgresql.conf
+sed -i 's/max_connections = 200/max_connections = 500/' /opt/stellar-default/common/postgresql/etc/postgresql.conf
+sed -i 's/max_connections = 100/max_connections = 500/' /opt/stellar/postgresql/data/postgresql.conf
+
+cat >> /opt/stellar/postgresql/etc/postgresql.conf << 'EOF'
+shared_buffers = 2GB
+effective_cache_size = 8GB
+work_mem = 16MB
+maintenance_work_mem = 512MB
+synchronous_commit = off
+checkpoint_completion_target = 0.9
+wal_buffers = 64MB
+EOF
+
+-- STEP 6: Verify all files show 500 --
+
+find / -name postgresql.conf 2>/dev/null | xargs grep max_connections
+
+-- STEP 7: Restart PostgreSQL inside container --
+
+supervisorctl stop postgresql
+sleep 3
+supervisorctl start postgresql
+sleep 3
+supervisorctl status postgresql
+
+-- STEP 8: Confirm live values one by one --
+
+su - postgres -c "psql -c 'SHOW shared_buffers;'"
+su - postgres -c "psql -c 'SHOW work_mem;'"
+su - postgres -c "psql -c 'SHOW wal_buffers;'"
+su - postgres -c "psql -c 'SHOW max_connections;'"
+su - postgres -c "psql -c 'SHOW effective_cache_size;'"
+su - postgres -c "psql -c 'SHOW synchronous_commit;'"
+
+-- Expected confirmed output --
+
+shared_buffers       = 2GB
+work_mem             = 16MB
+wal_buffers          = 64MB
+max_connections      = 500
+effective_cache_size = 8GB
+synchronous_commit   = off
+
+-- STEP 9: Exit container and restart node --
+
+exit
+cd ~/pi-node
+docker-compose restart
+
+
+================================================================================
+SECTION 24 — POSTGRESQL TUNING ERRORS AND FIXES
+================================================================================
+
+ERROR: max_connections still shows old value after restart
+CAUSE:  Multiple postgresql.conf files — sed edited the wrong one
+FIX:    Find all files first:
+        find / -name postgresql.conf 2>/dev/null | xargs grep max_connections
+        Edit files under /opt/stellar/ not /etc/postgresql/
+
+-----------------------------------------------------------------------
+
+ERROR: psql: FATAL: Peer authentication failed for user "postgres"
+CAUSE:  Cannot connect to psql as root directly
+FIX:    Use this instead:
+        su - postgres -c "psql -c 'SHOW max_connections;'"
+
+-----------------------------------------------------------------------
+
+ERROR: sed did not change the value
+CAUSE:  File had different value than what sed was looking for
+        e.g. file had 200 but sed was told to find 300
+FIX:    Always grep first to see exact current value:
+        grep max_connections /opt/stellar/postgresql/etc/postgresql.conf
+        Then sed using the exact value found
+
+-----------------------------------------------------------------------
+
+ERROR: Settings show in config file but SHOW command returns old value
+CAUSE:  PostgreSQL needs full stop and start — not just restart
+FIX:    supervisorctl stop postgresql
+        sleep 3
+        supervisorctl start postgresql
+        su - postgres -c "psql -c 'SHOW max_connections;'"
+
+-----------------------------------------------------------------------
+
+ERROR: Changes lost after docker-compose restart
+CAUSE:  Container rebuilt from image, wiping manual config changes
+FIX:    Always edit files under /opt/stellar/ (mounted volume)
+        Files under /opt/stellar/ persist across restarts
+        Files under /etc/ inside container reset on every rebuild
+
+
+================================================================================
+SECTION 25 — FINAL VERIFIED SETTINGS (11GB RAM VPS)
+================================================================================
+
+These are confirmed working settings verified live with SHOW commands.
+Tested on: Intel Xeon Gold 6230R / 11GB RAM / 235GB SSD
+
+-- PostgreSQL Settings --
+
+Setting                Value    Verified Live
+-------                -----    -------------
+max_connections        500      YES
+shared_buffers         2GB      YES
+effective_cache_size   8GB      YES
+work_mem               16MB     YES
+maintenance_work_mem   512MB    YES
+wal_buffers            64MB     YES
+synchronous_commit     off      YES
+checkpoint_completion  0.9      YES
+
+-- Horizon Settings --
+
+Setting                          Value
+-------                          -----
+HORIZON_PER_HOUR_RATE_LIMIT      0 (unlimited)
+HORIZON_MAX_DB_CONNECTIONS       50
+HORIZON_ORCA_MAX_DB_CONNECTIONS  50
+HORIZON_CONNECTION_TIMEOUT       55
+HORIZON_INGEST                   true
+
+-- System Settings --
+
+Setting    Value
+-------    -----
+Swap       4GB
+IPv6       Disabled (required)
+Firewall   31401 and 31402 open
+
+-- Scale guide for different RAM sizes --
+
+RAM     max_connections  shared_buffers  effective_cache  work_mem
+----    ---------------  --------------  ---------------  --------
+4GB     200              512MB           2GB              8MB
+8GB     300              1GB             4GB              12MB
+11GB    500              2GB             8GB              16MB
+16GB    600              4GB             12GB             32MB
+32GB    750              8GB             24GB             64MB
+
+
+================================================================================
+SECTION 26 — SSH CONNECTION TIMED OUT (GENERAL FIX)
+================================================================================
+
+PROBLEM:
+  You try to SSH into your VPS and get:
+    ssh: connect to host YOUR_IP port 22: Connection timed out
+    or
+    ssh: connect to host YOUR_IP port 22: Connection refused
+
+This does NOT always mean your server is down.
+It usually means SSH service stopped or firewall is blocking port 22.
+
+-- HOW TO FIX WITHOUT SSH ACCESS --
+
+STEP 1: Log into your VPS provider's control panel
+  - Contabo  → go to contabo.com → Your Services → click server → VNC Console
+  - Hetzner  → go to hetzner.com → Cloud Console → click server → Console
+  - DigitalOcean → Droplets → click server → Access → Launch Console
+  - AWS      → EC2 → Instances → Connect → EC2 Serial Console
+  - Any provider → look for "Console", "VNC", "Emergency Console", or "KVM"
+
+This gives you direct access to the server through the browser
+even when SSH is completely down.
+
+STEP 2: Log in with your root username and password in the browser console
+
+STEP 3: Run these commands one by one
+
+-- Check if SSH service is running --
+
+service ssh status
+
+-- If it shows "inactive" or "failed" start it --
+
+service ssh start
+
+-- Verify it started --
+
+service ssh status
+
+-- Allow SSH through firewall --
+
+ufw allow 22/tcp
+ufw allow ssh
+ufw reload
+ufw status
+
+-- If ufw is blocking everything, disable it temporarily --
+
+ufw disable
+
+-- Then try SSH from your computer again --
+-- If it works, re-enable ufw properly --
+
+ufw enable
+ufw allow 22/tcp
+ufw allow 31401/tcp
+ufw allow 31402/tcp
+ufw reload
+ufw status
+
+STEP 4: Try SSH from your computer again
+
+ssh root@YOUR_VPS_IP
+
+
+-- OTHER CAUSES OF SSH TIMEOUT --
+
+Cause                          Fix
+-----                          ---
+SSH service crashed            service ssh start
+UFW blocking port 22           ufw allow 22/tcp && ufw reload
+Cloud panel firewall blocking  Add port 22 rule in provider web panel
+Server completely frozen       Use provider console to reboot server
+Wrong IP address               Double check IP in provider control panel
+SSH key mismatch               Use password login from provider console first
+
+
+-- IMPORTANT NOTE --
+After disabling IPv6 (Section 7), some VPS providers route SSH
+through IPv6. If SSH stops working after disabling IPv6 run this
+from the provider console:
+
+echo "AddressFamily inet" >> /etc/ssh/sshd_config
+service ssh restart
+
+This forces SSH to use IPv4 only and fixes the issue.
+
+
+================================================================================
+QUICK REFERENCE CARD
+================================================================================
+
+Start node:          docker-compose up -d
+Stop node:           docker-compose down
+Restart node:        docker-compose restart
+Watch logs:          docker logs mainnet -f
+Check sync:          curl -s http://localhost:31401/ | python3 -m json.tool
+Full reset:          see Section 18
+Your API endpoint:   http://YOUR_VPS_IP:31401/
+
+Check sync progress:
+  echo "YOUR NODE:" && curl -s http://localhost:31401/ | python3 -m json.tool | grep ingest_latest_ledger
+  echo "PI MAINNET:" && curl -s https://api.mainnet.minepi.com | python3 -m json.tool | grep ingest_latest_ledger
+
+Verify PostgreSQL settings:
+  docker exec -it mainnet su - postgres -c "psql -c 'SHOW max_connections;'"
+
+Enter container:
+  docker exec -it mainnet bash
+
+Check RAM:
+  free -h
+
+Check Docker usage:
+  docker stats mainnet --no-stream
+
+
+================================================================================
+END OF GUIDE
+================================================================================

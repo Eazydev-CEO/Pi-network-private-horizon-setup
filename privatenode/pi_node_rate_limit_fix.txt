@@ -1,0 +1,221 @@
+================================================================================
+        PI NODE — HORIZON RATE LIMIT FIX DOCUMENTATION
+        Issue: 429 responses despite HORIZON_PER_HOUR_RATE_LIMIT=0 in .env
+        Date: April 27, 2026
+================================================================================
+
+
+================================================================================
+THE PROBLEM
+================================================================================
+
+Symptoms:
+  - 250 parallel requests → 192 blocked (429)
+  - HORIZON_PER_HOUR_RATE_LIMIT=0 set in ~/pi-node/.env
+  - Rate limit still active inside container
+
+Root Cause:
+  The docker-compose .env file does NOT pass settings into Horizon directly.
+  Horizon reads its config from its OWN env file inside the container:
+
+    /opt/stellar/horizon/etc/horizon.env
+
+  This file is sourced by the Horizon start script:
+    /opt/stellar/horizon/bin/horizon
+
+  Start script content:
+    #!/bin/bash
+    # This file is a simple wrapper around horizon that establishes the proper
+    # environment variables before executing the actual binary.
+    source /opt/stellar/horizon/etc/horizon.env
+    exec /usr/bin/stellar-horizon $@
+
+  So ANY settings must go into /opt/stellar/horizon/etc/horizon.env
+  using the correct "export" format — NOT the docker-compose .env file.
+
+
+================================================================================
+WHAT WENT WRONG DURING FIXING
+================================================================================
+
+MISTAKE 1 — Wrong file format
+  We wrote the env file WITHOUT "export" statements:
+    PER_HOUR_RATE_LIMIT=0        <- WRONG FORMAT
+  Correct format requires:
+    export PER_HOUR_RATE_LIMIT="0"   <- CORRECT
+
+MISTAKE 2 — Wrong DATABASE_URL
+  We used:   postgres://stellar:Youpasswordhere@127.0.0.1:5432/horizon
+  Correct:   postgres://stellar:Youpasswordhere..@localhost/horizon
+  Note: password has ".." at the end and host is "localhost" not "127.0.0.1"
+
+MISTAKE 3 — Missing required variables
+  Clearing the env file removed DATABASE_URL which Horizon requires to start.
+  Error seen: "Invalid config: db-url is blank"
+  Horizon crashed immediately (FATAL: Exited too quickly)
+
+HOW WE FOUND THE CORRECT FORMAT:
+  The migration backup contained the original working env file:
+    /opt/stellar/migration_backups/20260426_150503/horizon.env.20260426_150503
+  This showed us the exact format and all required variables.
+
+LESSON: Always check migration backups before editing config files.
+  cat /opt/stellar/migration_backups/*/horizon.env.*
+
+
+================================================================================
+THE FIX — COMPLETE CORRECT horizon.env
+================================================================================
+
+STEP 1 — Enter container
+
+docker exec -it mainnet bash
+
+
+STEP 2 — Check original backup first (always do this before editing)
+
+cat /opt/stellar/migration_backups/*/horizon.env.*
+
+
+STEP 3 — Write the correct horizon env file
+
+cat > /opt/stellar/horizon/etc/horizon.env << 'EOF'
+#!/bin/bash
+export DATABASE_URL="postgres://stellar:Youpasswordhere..@localhost/horizon"
+export LOG_LEVEL="info"
+export INGEST="true"
+export ENABLE_CAPTIVE_CORE_INGESTION="true"
+export INGEST_FAILED_TRANSACTIONS="true"
+export PER_HOUR_RATE_LIMIT="0"
+export NETWORK_PASSPHRASE="Pi Network"
+export DISABLE_ASSET_STATS="true"
+export HISTORY_ARCHIVE_URLS="http://localhost:1570,https://history.mainnet.minepi.com"
+export ADMIN_PORT=6060
+export HISTORY_RETENTION_COUNT=0
+export APPLY_MIGRATIONS=true
+export STELLAR_CORE_BINARY_PATH="/usr/bin/stellar-core"
+export CAPTIVE_CORE_STORAGE_PATH="/opt/stellar/horizon/captive-data"
+export CAPTIVE_CORE_CONFIG_PATH="/opt/stellar/horizon/etc/stellar-core-captive.yml"
+export CAPTIVE_CORE_HTTP_PORT=11726
+export MAX_DB_CONNECTIONS=500
+export CONNECTION_TIMEOUT=55
+EOF
+
+
+STEP 4 — Verify the file was written correctly
+
+cat /opt/stellar/horizon/etc/horizon.env
+
+
+STEP 5 — Restart Horizon
+
+supervisorctl start horizon
+sleep 5
+supervisorctl status horizon
+
+Expected output:
+  horizon    RUNNING   pid XXXX, uptime 0:00:05
+
+
+STEP 6 — Quick rate limit verification (inside container)
+
+for i in $(seq 1 20); do curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8000/; done
+
+All lines should return 200 — never 429.
+
+
+STEP 7 — Exit container and run full parallel test
+
+exit
+python3 pi_parallel_test.py
+
+
+================================================================================
+KEY SETTINGS EXPLAINED
+================================================================================
+
+Setting                          Value            Purpose
+-------                          -----            -------
+DATABASE_URL                     postgres://...   Horizon DB connection (REQUIRED)
+PER_HOUR_RATE_LIMIT              0                0 = unlimited requests
+MAX_DB_CONNECTIONS               500              DB connection pool size
+CONNECTION_TIMEOUT               55               Request timeout in seconds
+ENABLE_CAPTIVE_CORE_INGESTION    true             Use captive core for ingestion
+INGEST                           true             Enable ingestion
+NETWORK_PASSPHRASE               Pi Network       Must match Pi mainnet
+HISTORY_ARCHIVE_URLS             localhost+remote History sources
+CAPTIVE_CORE_CONFIG_PATH         .yml file path   Captive core config location
+
+
+================================================================================
+ORIGINAL RATE LIMIT VALUE
+================================================================================
+
+Before fix:  PER_HOUR_RATE_LIMIT = 72000  (= 20 requests per second)
+After fix:   PER_HOUR_RATE_LIMIT = 0      (= unlimited)
+
+
+================================================================================
+IMPORTANT RULES FOR EDITING horizon.env
+================================================================================
+
+1. ALWAYS use "export" before every variable
+   Wrong:   PER_HOUR_RATE_LIMIT=0
+   Correct: export PER_HOUR_RATE_LIMIT="0"
+
+2. ALWAYS keep DATABASE_URL — removing it crashes Horizon immediately
+
+3. ALWAYS check backup before editing
+   cat /opt/stellar/migration_backups/*/horizon.env.*
+
+4. The file is at /opt/stellar/horizon/etc/horizon.env
+   NOT at /opt/stellar/horizon.env (that file is separate and unused)
+
+5. After editing always restart with:
+   supervisorctl start horizon
+   NOT supervisorctl restart horizon (use start if it was stopped)
+
+6. Check logs if Horizon crashes:
+   cat /var/log/supervisor/horizon-stdout* 2>/dev/null | tail -30
+
+
+================================================================================
+HOW TO CHANGE PASSWORD IN FUTURE
+================================================================================
+
+If you change your PostgreSQL password, update it in TWO places:
+
+1. Inside container — horizon env:
+   sed -i 's/Youpasswordhere../NewPassword/g' /opt/stellar/horizon/etc/horizon.env
+   supervisorctl restart horizon
+
+2. Outside container — docker-compose env:
+   nano ~/pi-node/.env
+   Change: POSTGRES_PASSWORD=NewPassword
+   docker-compose restart
+
+Also update in PostgreSQL itself:
+   su - postgres -c "psql -c \"ALTER USER stellar PASSWORD 'NewPassword';\""
+
+
+================================================================================
+SECURITY REMINDER
+================================================================================
+
+Your current PostgreSQL password (Youpasswordhere..) was shared in chat.
+Change it when convenient:
+
+Inside container:
+  su - postgres -c "psql -c \"ALTER USER stellar PASSWORD 'NewStrongPassword2025';\""
+  sed -i 's/Youpasswordhere../NewStrongPassword2025/g' /opt/stellar/horizon/etc/horizon.env
+  supervisorctl restart horizon
+
+Outside container:
+  nano ~/pi-node/.env
+  # Change POSTGRES_PASSWORD=NewStrongPassword2025
+  docker-compose restart
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================
