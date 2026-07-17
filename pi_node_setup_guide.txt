@@ -1,6 +1,6 @@
 ================================================================================
         PI NETWORK PRIVATE NODE — FULL SETUP DOCUMENTATION
-        VPS: 38.60.211.235 | Date: April 26, 2026
+        VPS: 203.0.113.10 | Date: April 26, 2026
 ================================================================================
 
 OVERVIEW
@@ -8,7 +8,7 @@ OVERVIEW
 Goal: Run a private Pi Network Horizon node (same as api.mainnet.minepi.com)
 on a personal VPS to eliminate rate limits and gain full API control.
 
-The node at http://217.216.108.114:31401/ was used as reference — it is
+The node at http://198.51.100.20:31401/ was used as reference — it is
 someone else's private Pi node running the official Pi Docker image.
 
 Pi Network's Horizon API is Stellar-based. The official Docker image is:
@@ -228,7 +228,7 @@ Output confirmed:
   INFO success: stellar-core entered RUNNING state
   INFO success: horizon entered RUNNING state
 
-Node accessible at: http://38.60.211.235:31401/
+Node accessible at: http://203.0.113.10:31401/
 
 
 STEP 9 — Run in Background (Detached)
@@ -279,7 +279,7 @@ SECTION 5 — USING THE NODE IN YOUR BOTS
 
 Python (stellar-sdk):
   from stellar_sdk import Server
-  server = Server("http://38.60.211.235:31401")
+  server = Server("http://203.0.113.10:31401")
   # No rate limits, full control
 
 Horizon config tuning (inside container):
@@ -289,7 +289,7 @@ Horizon config tuning (inside container):
 
 Fee Bump transactions (works out of the box):
   from stellar_sdk import Server, Keypair, TransactionBuilder, Network
-  server = Server("http://38.60.211.235:31401")
+  server = Server("http://203.0.113.10:31401")
   # Build fee bump transactions normally
 
 

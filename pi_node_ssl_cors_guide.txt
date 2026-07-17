@@ -9,11 +9,11 @@ SECTION 1 — THE PROBLEM
 ================================================================================
 
 When you host your dashboard on HTTPS (e.g. https://pinodes.eazydev.com.ng)
-and your Pi node runs on plain HTTP (http://153.75.245.184:31401), browsers
+and your Pi node runs on plain HTTP (http://203.0.113.10:31401), browsers
 block the requests with this error:
 
   Mixed Content: The page at 'https://pinodes.eazydev.com.ng' was loaded
-  over HTTPS, but requested an insecure resource 'http://153.75.245.184:31401'
+  over HTTPS, but requested an insecure resource 'http://203.0.113.10:31401'
   This request has been blocked; the content must be served over HTTPS.
 
 This is a browser security rule called "Mixed Content" protection.
@@ -29,15 +29,15 @@ SECTION 2 — SOLUTION 1: POINT A SUBDOMAIN + ADD SSL TO VPS NODE
 ================================================================================
 
 This makes your node reachable at https://node1.eazydev.com.ng instead of
-http://153.75.245.184:31401
+http://203.0.113.10:31401
 
 -- STEP 1: Add DNS A Record in cPanel --
 
 Login to cPanel → Zone Editor (or DNS Zone Editor)
 Add these records:
 
-  Type: A    Name: node1    Value: 153.75.245.184    TTL: 300
-  Type: A    Name: node2    Value: 217.216.108.114   TTL: 300
+  Type: A    Name: node1    Value: 203.0.113.10    TTL: 300
+  Type: A    Name: node2    Value: 198.51.100.20   TTL: 300
 
 Wait 5-10 minutes for DNS to propagate.
 
@@ -95,7 +95,7 @@ Expected output:
 -- STEP 7: Update Dashboard Node URL --
 
 Change your node URL from:
-  http://153.75.245.184:31401
+  http://203.0.113.10:31401
 To:
   https://node1.eazydev.com.ng
 
@@ -175,8 +175,8 @@ Then use nodeUrl() in all fetch calls:
   fetch(nodeUrl(node.url), { ... })
 
 How it works:
-  http://153.75.245.184:31401
-  → https://corsproxy.io/?http%3A%2F%2F153.75.245.184%3A31401%2F
+  http://203.0.113.10:31401
+  → https://corsproxy.io/?http%3A%2F%2F203.0.113.10%3A31401%2F
 
 The proxy fetches the HTTP endpoint and returns it as HTTPS.
 The browser sees HTTPS → HTTPS and allows it.

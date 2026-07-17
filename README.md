@@ -6,6 +6,11 @@ This README combines the complete setup flow, SSL/domain routing, CORS fixes, Ho
 
 > **Important:** Use this only for legitimate Pi Network applications, development, monitoring, and infrastructure control. Keep private keys secure, follow Pi Network rules, and do not use this setup for spam, abuse, unauthorized automation, or activity that violates any platform terms.
 
+> **Every address here is a placeholder.** IPs come from the ranges RFC 5737
+> reserves for documentation — `203.0.113.10` stands for your node and
+> `198.51.100.20` for a reference node — domains use `example.com`, and secret
+> keys appear as `SXXXX…`. None of them route anywhere. Substitute your own.
+
 ---
 
 ## Table of Contents
@@ -622,7 +627,7 @@ Example blocked setup:
 
 ```text
 Dashboard: https://pinodes.example.com
-Node:      http://153.75.245.184:31401
+Node:      http://203.0.113.10:31401
 ```
 
 Correct setup:
