@@ -1,5 +1,10 @@
 # Pi Network Private Node Setup Guide
 
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![Stellar](https://img.shields.io/badge/Stellar-Horizon-000000?logo=stellar&logoColor=white)
+![Nginx](https://img.shields.io/badge/Nginx-SSL%20routing-009639?logo=nginx&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
 A practical setup and troubleshooting guide for running a private Pi Network Horizon node on a VPS using Docker.
 
 This README combines the complete setup flow, SSL/domain routing, CORS fixes, Horizon rate-limit configuration, health checks, PostgreSQL tuning, and common production errors found during real VPS deployments.
